@@ -64,6 +64,13 @@ while the tested base is unchanged. Bot merges explicitly request CI and Pages
 publication, since `GITHUB_TOKEN` writes do not trigger another workflow or Pages
 build automatically. Merge conflicts or validation failures stop delivery.
 
+Same-version daily checks also reconcile Pages publication for the exact current
+main commit. A completed matching build/site is a no-op; an active build is left
+alone. Only successful normal CI plus a proven stale/failed publication permits
+one publication-only recovery, durably recorded in an issue before requesting
+the build. An unknown response, mismatch or spent intent is held for an owner,
+never converted into another retry or a rerun of failed validation.
+
 Machines check the published manifest every 15 minutes with a machine-specific
 offset. Discovery only writes an administrator-protected pending identity; it
 never restarts the proxy. Mori Runner 1.1.180 or later drains idle runtime lanes
