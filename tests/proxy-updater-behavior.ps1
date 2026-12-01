@@ -6,13 +6,15 @@ $repo = Split-Path -Parent $PSScriptRoot
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $repo 'proxy-release.json') | ConvertFrom-Json
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('gc2cc-proxy-behavior-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
-$config = @{ install_dir = (Join-Path $testRoot 'installation'); port = 4141; service_name = 'fixture'; npm_registry = 'https://example.invalid/' }
+$config = @{ install_dir = (Join-Path $testRoot 'installation'); port = 4141; service_name = 'fixture'; npm_registry = 'https://example.invalid/'; pages_base_url = 'https://escapecat.github.io/gc2cc' }
 New-Item -ItemType Directory -Path $config.install_dir | Out-Null
 $script:events = @()
 $script:installed = '2.3.3'
 $script:idleChecks = 0
 $script:busyAt = 0
 $script:failHealth = $false
+$script:fetchFailure = $false
+$script:fetchOtherIdentity = $false
 function Get-ProxyVersion { param($Config) return $script:installed }
 function Assert-ProxyIdle {
     param($Config)
@@ -42,6 +44,13 @@ function Invoke-WebRequest {
     param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec)
     [IO.File]::WriteAllText($OutFile, 'fixture downloaded bytes')
 }
+function Invoke-RestMethod {
+    param($Uri, $TimeoutSec)
+    if ($script:fetchFailure) { throw 'fixture temporary network failure' }
+    $value = $manifest | ConvertTo-Json | ConvertFrom-Json
+    if ($script:fetchOtherIdentity) { $value.sha256 = 'f' * 64 }
+    return $value
+}
 try {
     Assert-ProxyManifest $manifest
     $bad = $manifest | ConvertTo-Json | ConvertFrom-Json
@@ -67,6 +76,19 @@ try {
     Assert-ProxyDiscoveredIdentity $pending $manifest
     $pending.sha256 = 'f' * 64
     try { Assert-ProxyDiscoveredIdentity $pending $manifest; throw 'accepted changed release identity' } catch { if ($_ -notmatch 'identity changed') { throw } }
+
+    $configPath = Join-Path $testRoot 'config.json'
+    Write-ProxyJson $configPath $config
+    foreach ($failureMode in @('network', 'identity')) {
+        $script:fetchFailure = $failureMode -eq 'network'
+        $script:fetchOtherIdentity = $failureMode -eq 'identity'
+        try { Invoke-ProxyMaintenance $configPath; throw 'accepted unavailable or changed manifest' } catch { if ($_ -notmatch 'network failure|identity changed') { throw } }
+        $failedAttempt = Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json
+        Assert-Equal $failedAttempt.state 'failed' 'pre-switch failure terminates'
+        Assert-Equal $failedAttempt.sha256 $manifest.sha256 'pre-switch failure remains bound to discovered target'
+        Assert-Equal $script:events.Count 0 'pre-switch failure cannot alter a service'
+    }
+    $script:fetchFailure = $false; $script:fetchOtherIdentity = $false
 
     $script:busyAt = 1
     Assert-Equal (Invoke-ProxyUpdate $config $manifest $testRoot) 'waiting_for_idle' 'busy maintenance'

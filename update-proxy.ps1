@@ -252,7 +252,8 @@ function Invoke-ProxyUpdate {
     }
 }
 
-if (-not $LibraryOnly) {
+function Invoke-ProxyMaintenance {
+    param([string] $ConfigPath, [switch] $CheckOnly)
     $stateDirectory = Split-Path -Parent ([IO.Path]::GetFullPath($ConfigPath))
     $config = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
     if ($config.pages_base_url -cne 'https://escapecat.github.io/gc2cc' -or $config.service_name -notmatch '^[A-Za-z0-9_-]+$' -or
@@ -269,8 +270,7 @@ if (-not $LibraryOnly) {
         $manifest = Invoke-RestMethod -Uri "$($config.pages_base_url)/proxy-release.json" -TimeoutSec 30
         if (-not $CheckOnly) { Assert-ProxyDiscoveredIdentity $attemptIdentity $manifest }
         $result = Invoke-ProxyUpdate $config $manifest $stateDirectory -DiscoverOnly:$CheckOnly
-        Write-Output $result
-        if ($result -eq 'waiting_for_idle') { exit 2 }
+        return $result
     } catch {
         if (-not $CheckOnly -and $attemptIdentity.schema_version -eq 1 -and
             $attemptIdentity.version -match '^\d+\.\d+\.\d+-gc2cc\.\d+$' -and $attemptIdentity.sha256 -match '^[a-f0-9]{64}$') {
@@ -281,4 +281,10 @@ if (-not $LibraryOnly) {
         }
         throw
     } finally { if ($lock) { $lock.Dispose() } }
+}
+
+if (-not $LibraryOnly) {
+    $result = Invoke-ProxyMaintenance -ConfigPath $ConfigPath -CheckOnly:$CheckOnly
+    Write-Output $result
+    if ($result -eq 'waiting_for_idle') { exit 2 }
 }
