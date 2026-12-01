@@ -54,7 +54,11 @@ Updates remain pinned to owned builds, not the upstream npm namespace. A daily
 upstream sync validates and merges a stable release into the owned fork, retaining
 the historical-image budget. Its release workflow publishes a versioned package
 and SHA-256 without replacing existing assets. The daily gc2cc workflow verifies
-that release's successful validation, updates both installer and
+that release's successful validation and verifies the exact asset SHA-256. Before
+editing any version reference, its existing Windows job installs that tarball
+globally using Node22/npm10, an empty private cache, offline mode and an unreachable
+registry, then checks every runtime node against the installed package's own lock
+(including extra/missing/version drift and complete bundled roots). Only then it updates both installer and
 `proxy-release.json`, runs the full offline suite, and automatically merges only
 while the tested base is unchanged. Bot merges explicitly request CI and Pages
 publication, since `GITHUB_TOKEN` writes do not trigger another workflow or Pages

@@ -11,12 +11,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22.23.4"
       - name: Validate offline installer boundaries
         shell: pwsh
         run: |
           ./tests/install-package-smoke.ps1
           ./tests/owned-proxy-package-smoke.ps1
           ./tests/monthly-owned-release-smoke.ps1
+          node ./tests/windows-consumer-gate-smoke.mjs
           ./tests/nssm-configuration-smoke.ps1
           ./tests/runtime-updater-smoke.ps1
           ./tests/proxy-updater-behavior.ps1
