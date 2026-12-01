@@ -30,6 +30,10 @@ try {
             if (Test-ProxyLegacyServiceReadFailure $bad $identity) { throw "Non-integer $field granted recovery" }
         }
     }
+    foreach ($field in @('state', 'message', 'version', 'sha256')) {
+        $bad = $original.Clone(); $bad[$field] = @($original[$field])
+        if (Test-ProxyLegacyServiceReadFailure $bad $identity) { throw "Array-shaped $field granted recovery" }
+    }
     if (Test-Path -LiteralPath (Join-Path $testRoot 'proxy-config-snapshots')) { throw 'Refusal created a recovery claim' }
     Write-ProxyJson $status $original
     $originalBytes = [IO.File]::ReadAllBytes($status)

@@ -72,6 +72,8 @@ function Test-ProxyLegacyServiceReadFailure {
     param([object] $Status, [object] $Identity)
     return (($Status.schema_version -is [int] -or $Status.schema_version -is [long]) -and $Status.schema_version -eq 1 -and
         ($Status.attempts -is [int] -or $Status.attempts -is [long]) -and $Status.state -ceq 'failed' -and $Status.attempts -eq 1 -and
+        $Status.state -is [string] -and $Status.message -is [string] -and $Status.version -is [string] -and $Status.sha256 -is [string] -and
+        $Identity.version -is [string] -and $Identity.sha256 -is [string] -and
         $Status.version -ceq '2.10.1-gc2cc.3' -and $Status.sha256 -ceq '42304058b77bf3c219a242766ddb439e342723b345fe1d3c781cbff7c2767316' -and
         $Status.version -ceq $Identity.version -and $Status.sha256 -ceq $Identity.sha256 -and
         $Status.message -ceq 'Existing proxy service start arguments are unrecognized')
