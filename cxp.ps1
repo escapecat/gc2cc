@@ -21,7 +21,7 @@
 #                                           // and --ask-for-approval never
 #   }
 
-$base       = 'http://localhost:4141'
+$base       = 'http://127.0.0.1:4141'
 $pagesBase  = 'https://escapecat.github.io/gc2cc'
 $configPath = Join-Path $HOME '.local\share\gc2cc\cxp.json'
 $codexHome  = Join-Path $env:LOCALAPPDATA 'gc2cc\codex-home'
