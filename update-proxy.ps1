@@ -41,6 +41,48 @@ function Assert-ProxyDiscoveredIdentity {
     }
 }
 
+function Get-ProxyUtcNow { return [DateTimeOffset]::UtcNow }
+
+function Convert-ProxyTimestamp {
+    param([object] $Value)
+    if ($Value -is [DateTimeOffset]) { return $Value.ToUniversalTime() }
+    if ($Value -is [DateTime] -and $Value.Kind -ne [DateTimeKind]::Unspecified) { return [DateTimeOffset]::new($Value).ToUniversalTime() }
+    if ($Value -isnot [string] -or $Value -notmatch '(Z|\+00:00)$') { throw 'Proxy retry timestamp must declare its UTC timezone' }
+    return [DateTimeOffset]::Parse($Value, [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
+}
+
+function Write-ProxyFailure {
+    param([string] $Path, [object] $Identity, [int] $Attempts, [string] $Message, [bool] $SwitchStarted)
+    $now = Get-ProxyUtcNow
+    $state = 'failed'
+    $retryAfter = ''
+    if (-not $SwitchStarted -and $Attempts -le 4 -and $Message.Contains('PROXY_RETRYABLE:')) {
+        $state = 'retryable_failed'
+        $retryAfter = $now.AddMinutes(15 * [Math]::Pow(2, $Attempts - 1)).ToString('o')
+    }
+    Write-ProxyJson $Path @{
+        schema_version = 1; state = $state; version = $Identity.version; sha256 = $Identity.sha256
+        message = $Message; attempts = $Attempts; retry_after = $retryAfter; updated_at = $now.ToString('o')
+    }
+    return $state
+}
+
+function Get-ProxyAttemptNumber {
+    param([string] $Path, [object] $Identity)
+    if (-not (Test-Path -LiteralPath $Path)) { return 1 }
+    $previous = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
+    if ($previous.version -cne $Identity.version -or $previous.sha256 -cne $Identity.sha256) { return 1 }
+    if ($previous.state -in @('staging', 'switching', 'failed')) { throw 'Previous proxy attempt is terminal or uncertain; automatic replay is forbidden' }
+    if ($previous.state -eq 'retryable_failed') {
+        if ($previous.attempts -notin @(1, 2, 3, 4)) { throw 'Invalid proxy retry status; refusing an automatic replay' }
+        $retryAfter = Convert-ProxyTimestamp $previous.retry_after
+        if ((Get-ProxyUtcNow) -lt $retryAfter) { return 0 }
+        return ([int]$previous.attempts + 1)
+    }
+    if ($previous.state -eq 'waiting_for_idle' -and [int]$previous.attempts -ge 1) { return [int]$previous.attempts }
+    return 1
+}
+
 function Assert-ProxyChildPath {
     param([string] $Root, [string] $Path)
     $absoluteRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
@@ -91,7 +133,8 @@ function Get-VerifiedProxyDownload {
     if ((Test-Path -LiteralPath $Destination) -and (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -ieq $Sha256) { return }
     $temporary = "$Destination.$([guid]::NewGuid().ToString('N')).download"
     try {
-        Invoke-WebRequest -Uri $Uri -OutFile $temporary -UseBasicParsing -TimeoutSec 180
+        try { Invoke-WebRequest -Uri $Uri -OutFile $temporary -UseBasicParsing -TimeoutSec 180 }
+        catch { throw "PROXY_RETRYABLE: Download failed before service mutation: $_" }
         if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ine $Sha256) { throw 'Proxy or portable Node download SHA-256 mismatch' }
         Move-Item -LiteralPath $temporary -Destination $Destination -Force
     } finally {
@@ -147,7 +190,7 @@ function New-ProxyCandidate {
         & $node $npm install --global --prefix $prefix --registry $Config.npm_registry --no-fund --no-audit --ignore-scripts $package *> $npmLog
         $npmExit = $LASTEXITCODE
     } finally { $env:Path = $oldPath; $ErrorActionPreference = $oldErrorPreference }
-    if ($npmExit -ne 0) { throw "Candidate dependency installation failed; see $npmLog" }
+    if ($npmExit -ne 0) { throw "PROXY_RETRYABLE: Candidate dependency installation failed before service mutation; see $npmLog" }
     $packageMetadata = Get-Content -Raw -LiteralPath (Join-Path $prefix 'node_modules\@jeffreycao\copilot-api\package.json') | ConvertFrom-Json
     if ($packageMetadata.version -cne $Manifest.version -or -not (Test-Path -LiteralPath $entry)) { throw 'Candidate package version or entry validation failed' }
     try {
@@ -184,13 +227,13 @@ function Start-ProxyService {
 }
 
 function Invoke-ProxyUpdate {
-    param([object] $Config, [object] $Manifest, [string] $StateDirectory, [switch] $DiscoverOnly)
+    param([object] $Config, [object] $Manifest, [string] $StateDirectory, [switch] $DiscoverOnly, [int] $AttemptNumber = 1)
     Assert-ProxyManifest $Manifest
     $statusPath = Join-Path $StateDirectory 'proxy-update-status.json'
     $pendingPath = Join-Path $StateDirectory 'pending-proxy-update.json'
     $writeStatus = {
         param([string] $State, [string] $Message = '')
-        Write-ProxyJson $statusPath @{ schema_version = 1; state = $State; version = $Manifest.version; sha256 = $Manifest.sha256; message = $Message; updated_at = [DateTime]::UtcNow.ToString('o') }
+        Write-ProxyJson $statusPath @{ schema_version = 1; state = $State; version = $Manifest.version; sha256 = $Manifest.sha256; message = $Message; attempts = $AttemptNumber; updated_at = (Get-ProxyUtcNow).ToString('o') }
     }
     $comparison = Compare-ProxyVersion (Get-ProxyVersion $Config) $Manifest.version
     if ($comparison -ge 0) {
@@ -206,6 +249,7 @@ function Invoke-ProxyUpdate {
         Write-ProxyJson $pendingPath @{ schema_version = 1; state = 'pending'; version = $Manifest.version; sha256 = $Manifest.sha256; updated_at = [DateTime]::UtcNow.ToString('o') }
         return 'pending'
     }
+    $switchStarted = $false
     try {
         Assert-ProxyIdle $Config
         & $writeStatus 'staging'
@@ -225,6 +269,7 @@ function Invoke-ProxyUpdate {
         $previous = @{ node = $previousApplication; parameters = $previousParameters; runtime = $previousPointer }
         Write-ProxyJson (Join-Path $StateDirectory 'proxy-rollback.json') $previous
         & $writeStatus 'switching'
+        $switchStarted = $true
         try {
             Stop-ProxyService $Config
             Set-ProxyServiceSetting $Config 'Application' $node
@@ -247,7 +292,8 @@ function Invoke-ProxyUpdate {
         return 'completed'
     } catch {
         if ($_ -match 'PROXY_WAITING_FOR_IDLE:') { & $writeStatus 'waiting_for_idle' ([string]$_); return 'waiting_for_idle' }
-        & $writeStatus 'failed' ([string]$_)
+        $failureState = Write-ProxyFailure $statusPath $Manifest $AttemptNumber ([string]$_) $switchStarted
+        if ($failureState -eq 'retryable_failed') { return $failureState }
         throw
     }
 }
@@ -262,21 +308,30 @@ function Invoke-ProxyMaintenance {
     if (-not $CheckOnly) { $lockPath = Join-Path $stateDirectory 'proxy-update.lock' }
     $lock = $null
     $attemptIdentity = $null
+    $attemptNumber = 1
+    $invokingUpdate = $false
+    $canRecordFailure = $false
     try {
         $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
         if (-not $CheckOnly) {
             $attemptIdentity = Get-Content -Raw -LiteralPath (Join-Path $stateDirectory 'pending-proxy-update.json') | ConvertFrom-Json
+            $attemptNumber = Get-ProxyAttemptNumber (Join-Path $stateDirectory 'proxy-update-status.json') $attemptIdentity
+            if ($attemptNumber -eq 0) { return 'retryable_failed' }
+            $canRecordFailure = $true
         }
-        $manifest = Invoke-RestMethod -Uri "$($config.pages_base_url)/proxy-release.json" -TimeoutSec 30
+        try { $manifest = Invoke-RestMethod -Uri "$($config.pages_base_url)/proxy-release.json" -TimeoutSec 30 }
+        catch { throw "PROXY_RETRYABLE: Release discovery failed before service mutation: $_" }
         if (-not $CheckOnly) { Assert-ProxyDiscoveredIdentity $attemptIdentity $manifest }
-        $result = Invoke-ProxyUpdate $config $manifest $stateDirectory -DiscoverOnly:$CheckOnly
+        Assert-ProxyManifest $manifest
+        $invokingUpdate = $true
+        $result = Invoke-ProxyUpdate $config $manifest $stateDirectory -DiscoverOnly:$CheckOnly -AttemptNumber $attemptNumber
         return $result
     } catch {
-        if (-not $CheckOnly -and $attemptIdentity.schema_version -eq 1 -and
+        if (-not $CheckOnly -and $canRecordFailure -and $attemptIdentity.schema_version -eq 1 -and
             $attemptIdentity.version -match '^\d+\.\d+\.\d+-gc2cc\.\d+$' -and $attemptIdentity.sha256 -match '^[a-f0-9]{64}$') {
-            Write-ProxyJson (Join-Path $stateDirectory 'proxy-update-status.json') @{
-                schema_version = 1; state = 'failed'; version = $attemptIdentity.version; sha256 = $attemptIdentity.sha256
-                message = [string]$_; updated_at = [DateTime]::UtcNow.ToString('o')
+            if (-not $invokingUpdate) {
+                $failureState = Write-ProxyFailure (Join-Path $stateDirectory 'proxy-update-status.json') $attemptIdentity $attemptNumber ([string]$_) $false
+                if ($failureState -eq 'retryable_failed') { return $failureState }
             }
         }
         throw

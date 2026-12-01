@@ -15,6 +15,9 @@ $script:busyAt = 0
 $script:failHealth = $false
 $script:fetchFailure = $false
 $script:fetchOtherIdentity = $false
+$script:fakeNow = [DateTimeOffset]::UtcNow
+$script:stageFailure = $false
+function Get-ProxyUtcNow { return $script:fakeNow }
 function Get-ProxyVersion { param($Config) return $script:installed }
 function Assert-ProxyIdle {
     param($Config)
@@ -24,6 +27,7 @@ function Assert-ProxyIdle {
 function New-ProxyCandidate {
     param($Config, $Manifest, $StateDirectory)
     $script:events += 'stage'
+    if ($script:stageFailure) { throw 'PROXY_RETRYABLE: fixture dependency download failed before service mutation' }
     return @{ node = (Join-Path $Config.install_dir 'new-node.exe'); entry = (Join-Path $Config.install_dir 'new-main.js'); prefix = (Join-Path $Config.install_dir 'new-prefix') }
 }
 function Get-ProxyServiceSetting {
@@ -37,7 +41,7 @@ function Start-ProxyService { param($Config) $script:events += 'start' }
 function Test-ProxyHealth {
     param($Config)
     $script:events += 'health'
-    if ($script:failHealth) { $script:failHealth = $false; throw 'fixture new service failure' }
+    if ($script:failHealth) { $script:failHealth = $false; throw 'PROXY_RETRYABLE: fixture new service failure after switching' }
 }
 function Assert-Equal { param($Actual, $Expected, $Reason) if ($Actual -cne $Expected) { throw "$Reason expected=$Expected actual=$Actual" } }
 function Invoke-WebRequest {
@@ -79,15 +83,32 @@ try {
 
     $configPath = Join-Path $testRoot 'config.json'
     Write-ProxyJson $configPath $config
-    foreach ($failureMode in @('network', 'identity')) {
-        $script:fetchFailure = $failureMode -eq 'network'
-        $script:fetchOtherIdentity = $failureMode -eq 'identity'
-        try { Invoke-ProxyMaintenance $configPath; throw 'accepted unavailable or changed manifest' } catch { if ($_ -notmatch 'network failure|identity changed') { throw } }
+    $script:fetchFailure = $true
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        if ($attempt -le 4) {
+            Assert-Equal (Invoke-ProxyMaintenance $configPath) 'retryable_failed' 'temporary network failure is retryable'
+        } else {
+            try { Invoke-ProxyMaintenance $configPath; throw 'accepted endless retry' } catch { if ($_ -notmatch 'PROXY_RETRYABLE:') { throw } }
+        }
         $failedAttempt = Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json
-        Assert-Equal $failedAttempt.state 'failed' 'pre-switch failure terminates'
+        Assert-Equal $failedAttempt.attempts $attempt 'retry counter persists'
         Assert-Equal $failedAttempt.sha256 $manifest.sha256 'pre-switch failure remains bound to discovered target'
         Assert-Equal $script:events.Count 0 'pre-switch failure cannot alter a service'
+        if ($attempt -le 4) {
+            $expected = $script:fakeNow.AddMinutes(15 * [Math]::Pow(2, $attempt - 1))
+            Assert-Equal ((Convert-ProxyTimestamp $failedAttempt.retry_after).UtcDateTime.Ticks) $expected.UtcDateTime.Ticks 'bounded exponential backoff'
+            Assert-Equal (Invoke-ProxyMaintenance $configPath) 'retryable_failed' 'not-due retry does nothing'
+            Invoke-ProxyUpdate $config $manifest $testRoot -DiscoverOnly | Out-Null
+            Assert-Equal ((Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json).attempts) $attempt 'discovery cannot reset retry counter'
+            $script:fakeNow = $expected.AddSeconds(1)
+        } else { Assert-Equal $failedAttempt.state 'failed' 'retry exhaustion terminates explicitly' }
     }
+    try { Invoke-ProxyMaintenance $configPath; throw 'accepted terminal replay' } catch { if ($_ -notmatch 'automatic replay is forbidden') { throw } }
+    Assert-Equal ((Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json).attempts) 5 'terminal replay must retain exhausted counter'
+    Write-ProxyJson (Join-Path $testRoot 'proxy-update-status.json') @{ state = 'completed'; version = $manifest.version; sha256 = $manifest.sha256 }
+    $script:fetchFailure = $false; $script:fetchOtherIdentity = $true
+    try { Invoke-ProxyMaintenance $configPath; throw 'accepted changed manifest' } catch { if ($_ -notmatch 'identity changed') { throw } }
+    Assert-Equal ((Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json).state) 'failed' 'identity change is not transient'
     $script:fetchFailure = $false; $script:fetchOtherIdentity = $false
 
     $script:busyAt = 1
@@ -98,6 +119,10 @@ try {
     Assert-Equal ($script:events -join ',') 'stage' 'second idle fence must precede any service stop'
 
     $script:events = @(); $script:busyAt = 0
+    $script:stageFailure = $true
+    Assert-Equal (Invoke-ProxyUpdate $config $manifest $testRoot) 'retryable_failed' 'pre-switch dependency error is safe to retry'
+    Assert-Equal ($script:events -join ',') 'stage' 'staging failure cannot stop a service'
+    $script:stageFailure = $false; $script:events = @()
     Assert-Equal (Invoke-ProxyUpdate $config $manifest $testRoot) 'completed' 'healthy candidate'
     $pointerPath = Join-Path $config.install_dir 'proxy-runtime.json'
     $pointer = Get-Content -Raw -LiteralPath $pointerPath | ConvertFrom-Json

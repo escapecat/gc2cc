@@ -78,6 +78,14 @@ pointer, and retains the complete old prefix. Bound status and rollback evidence
 live under `%ProgramData%\gc2cc-updater\`. This is content-pinned delivery, not a
 claim that GitHub has enabled server-side release immutability.
 
+Temporary download/npm-staging failures are retryable only before any service
+stop: attempts 1–4 retain the exact target identity and wait 15, 30, 60 and 120
+minutes. A fifth failed attempt is terminal. Discovery cannot reset that count,
+and neither a not-yet-due retry nor an uncertain/failed switch is replayed.
+Mori restores normal lanes while waiting. Busy-process deferral does not consume
+this transient-failure budget. Digest, origin and compatibility failures remain
+terminal rather than being hidden in a retry loop.
+
 Existing installations can install just the fixed updater tasks with an elevated
 `install-proxy-updater.ps1`; that bootstrap does not run the full installer or
 replace a live proxy. The original explicit `upgrade-runtime` task remains
