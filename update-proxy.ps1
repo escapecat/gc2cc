@@ -260,15 +260,25 @@ if (-not $LibraryOnly) {
     $lockPath = Join-Path $stateDirectory 'proxy-discovery.lock'
     if (-not $CheckOnly) { $lockPath = Join-Path $stateDirectory 'proxy-update.lock' }
     $lock = $null
+    $attemptIdentity = $null
     try {
         $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
-        $manifest = Invoke-RestMethod -Uri "$($config.pages_base_url)/proxy-release.json" -TimeoutSec 30
         if (-not $CheckOnly) {
-            $pending = Get-Content -Raw -LiteralPath (Join-Path $stateDirectory 'pending-proxy-update.json') | ConvertFrom-Json
-            Assert-ProxyDiscoveredIdentity $pending $manifest
+            $attemptIdentity = Get-Content -Raw -LiteralPath (Join-Path $stateDirectory 'pending-proxy-update.json') | ConvertFrom-Json
         }
+        $manifest = Invoke-RestMethod -Uri "$($config.pages_base_url)/proxy-release.json" -TimeoutSec 30
+        if (-not $CheckOnly) { Assert-ProxyDiscoveredIdentity $attemptIdentity $manifest }
         $result = Invoke-ProxyUpdate $config $manifest $stateDirectory -DiscoverOnly:$CheckOnly
         Write-Output $result
         if ($result -eq 'waiting_for_idle') { exit 2 }
+    } catch {
+        if (-not $CheckOnly -and $attemptIdentity.schema_version -eq 1 -and
+            $attemptIdentity.version -match '^\d+\.\d+\.\d+-gc2cc\.\d+$' -and $attemptIdentity.sha256 -match '^[a-f0-9]{64}$') {
+            Write-ProxyJson (Join-Path $stateDirectory 'proxy-update-status.json') @{
+                schema_version = 1; state = 'failed'; version = $attemptIdentity.version; sha256 = $attemptIdentity.sha256
+                message = [string]$_; updated_at = [DateTime]::UtcNow.ToString('o')
+            }
+        }
+        throw
     } finally { if ($lock) { $lock.Dispose() } }
 }
