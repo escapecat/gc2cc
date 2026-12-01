@@ -369,8 +369,27 @@ function Get-ProxyServiceSetting {
     return $result
 }
 
+function Open-ProxyServiceParametersKey {
+    param([object] $Config)
+    if ($Config.service_name -isnot [string] -or $Config.service_name -notmatch '^[A-Za-z0-9_-]{1,256}$') { throw 'Proxy service name is invalid' }
+    return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$($Config.service_name)\Parameters", $true)
+}
+
 function Set-ProxyServiceSetting {
     param([object] $Config, [string] $Setting, [string] $Value)
+    if ($Setting -ceq 'AppParameters') {
+        $key = $null
+        try {
+            # Windows PowerShell native argument passing removes embedded path quotes.
+            $key = Open-ProxyServiceParametersKey $Config
+            if (-not $key) { throw 'Proxy service parameter key is missing' }
+            $key.SetValue('AppParameters', $Value, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            $stored = $key.GetValue('AppParameters', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($stored -isnot [string] -or $stored -cne $Value) { throw 'Proxy service parameters did not round-trip exactly' }
+        } catch { throw 'Unable to set proxy service AppParameters exactly' }
+        finally { if ($key) { $key.Dispose() } }
+        return
+    }
     $previous = $ErrorActionPreference
     try { $ErrorActionPreference = 'Continue'; & (Get-ProxyTrustedNssm) set $Config.service_name $Setting $Value *> $null; $code = $LASTEXITCODE }
     finally { $ErrorActionPreference = $previous }
