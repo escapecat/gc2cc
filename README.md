@@ -89,6 +89,9 @@ uses fresh protected staging and an empty offline npm cache; no user-staged Node
 or runtime is reused. The service controller is the protected, independently
 ZIP-hash-verified win64 NSSM, not the user-directory copy. Completion status carries
 minimal process attestation, never raw command lines or credentials.
+Service settings are read exactly from the fixed existing service registry key,
+without environment expansion or a native-output decoder. This preserves Unicode,
+quotes, whitespace and rollback values on Windows PowerShell 5.1 as well as PowerShell 7.
 New service logs live in protected `service-logs` below the updater state root:
 SYSTEM/Administrators have full access and only the exact installing user has
 read access. Old SCM log paths are restored only for the accepted legacy rollback.
