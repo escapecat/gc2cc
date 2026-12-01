@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string] $ConfigPath = (Join-Path $env:ProgramData 'gc2cc-updater\config.json')
+    [string] $ConfigPath = (Join-Path $env:ProgramData 'gc2cc-updater\config.json'),
+    [switch] $ProxyOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +34,32 @@ try {
     }
 
     Write-UpgradeStatus 'preparing'
+    $directory = Split-Path $ConfigPath
+    $installer = Join-Path $directory 'install.ps1'
+    Invoke-WebRequest `
+        -Uri "$($config.pages_base_url)/install.ps1?updater=$([DateTime]::UtcNow.Ticks)" `
+        -OutFile $installer `
+        -UseBasicParsing
+
+    $packagePath = Join-Path $config.install_dir 'npm\global\node_modules\@jeffreycao\copilot-api\package.json'
+    $installedVersion = if (Test-Path -LiteralPath $packagePath) {
+        try { (Get-Content -LiteralPath $packagePath -Raw | ConvertFrom-Json).version } catch { '' }
+    } else { '' }
+
+    if ($ProxyOnly) {
+        $installerText = Get-Content -LiteralPath $installer -Raw -Encoding UTF8
+        $pinnedMatch = [regex]::Match($installerText, 'gc2cc-v(?<version>\d+\.\d+\.\d+-gc2cc\.\d+)')
+        if (-not $pinnedMatch.Success) {
+            throw 'Downloaded installer does not declare a pinned owned proxy version'
+        }
+        $targetVersion = $pinnedMatch.Groups['version'].Value
+        $svc = Get-Service -Name ([string]$config.service_name) -ErrorAction SilentlyContinue
+        if ($installedVersion -eq $targetVersion -and $svc -and $svc.Status -eq 'Running') {
+            Write-UpgradeStatus 'up_to_date' "copilot-api $installedVersion"
+            exit 0
+        }
+    }
+
     $active = @(Get-CimInstance Win32_Process | Where-Object {
         $_.Name -in @('codex.exe', 'claude.exe')
     })
@@ -41,25 +68,25 @@ try {
         exit 2
     }
 
-    $directory = Split-Path $ConfigPath
-    $installer = Join-Path $directory 'install.ps1'
-    Invoke-WebRequest `
-        -Uri "$($config.pages_base_url)/install.ps1?updater=$([DateTime]::UtcNow.Ticks)" `
-        -OutFile $installer `
-        -UseBasicParsing
     Write-UpgradeStatus 'installing'
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer `
-        -Port ([int]$config.port) `
-        -ServiceName ([string]$config.service_name) `
-        -InstallDir ([string]$config.install_dir) `
-        -NpmRegistry ([string]$config.npm_registry) `
-        -PagesBaseUrl ([string]$config.pages_base_url) `
-        -UserHome ([string]$config.user_home) `
-        -InstallClis ([string]$config.install_clis) `
-        -NonInteractive `
-        -Elevated
+    $installArgs = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer,
+        '-Port', ([int]$config.port),
+        '-ServiceName', ([string]$config.service_name),
+        '-InstallDir', ([string]$config.install_dir),
+        '-NpmRegistry', ([string]$config.npm_registry),
+        '-PagesBaseUrl', ([string]$config.pages_base_url),
+        '-UserHome', ([string]$config.user_home),
+        '-NonInteractive',
+        '-Elevated'
+    )
+    if ($ProxyOnly) {
+        $installArgs += @('-InstallClis', 'none', '-SkipAuth', '-SkipPath')
+    } else {
+        $installArgs += @('-InstallClis', ([string]$config.install_clis))
+    }
+    & powershell.exe @installArgs
     if ($LASTEXITCODE -ne 0) { throw "gc2cc installer exited with $LASTEXITCODE" }
-    $packagePath = Join-Path $config.install_dir 'npm\global\node_modules\@jeffreycao\copilot-api\package.json'
     $version = if (Test-Path -LiteralPath $packagePath) {
         (Get-Content -LiteralPath $packagePath -Raw | ConvertFrom-Json).version
     } else { 'unknown' }

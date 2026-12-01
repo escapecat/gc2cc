@@ -15,7 +15,7 @@ What this gives you:
 - At install time you pick which wrappers to deploy (ccp, cxp, both, or neither).
 - The `ccp.cmd` / `cxp.cmd` shims invoke Windows PowerShell by absolute system path, so they keep working even in shells whose PATH has not refreshed after install.
 - The model menu is **built dynamically** from the proxy's `/v1/models` — restart the service and any new Copilot model (gpt-5.5, gpt-5.6, claude-opus-4.8, …) shows up automatically. No need to bump `ccp.ps1`.
-- The proxy is our maintained [`escapecat/copilot-api`](https://github.com/escapecat/copilot-api/tree/gc2cc/stable) build, based on upstream [`caozhiyuan/copilot-api`](https://github.com/caozhiyuan/copilot-api) 2.3.3. It retains the package name `@jeffreycao/copilot-api` for the service entrypoint, but installs a versioned GitHub release tarball with a pinned SHA-256, not the upstream npm release. The current owned build is `2.3.3-gc2cc.1`.
+- The proxy is our maintained [`escapecat/copilot-api`](https://github.com/escapecat/copilot-api/tree/gc2cc/stable) build, based on upstream [`caozhiyuan/copilot-api`](https://github.com/caozhiyuan/copilot-api) 2.10.1. It retains the package name `@jeffreycao/copilot-api` for the service entrypoint, but installs a versioned GitHub release tarball with a pinned SHA-256, not the upstream npm release. The current owned build is `2.10.1-gc2cc.1`.
 
 ## Install
 
@@ -224,7 +224,7 @@ irm https://escapecat.github.io/gc2cc/status.ps1 -OutFile status.ps1
 
 Easiest: `ccp upgrade` — it fetches the latest `install.ps1` from Pages and re-runs it (will trigger UAC). Equivalent to running the one-liner again.
 
-Either path always runs `npm install -g @jeffreycao/copilot-api@2.3.3`, so a re-run keeps the proxy pinned to the tested version (check `package.json` in `%LOCALAPPDATA%\gc2cc\npm\global\node_modules\@jeffreycao\copilot-api\`).
+Either path always installs the pinned owned build (`2.10.1-gc2cc.1`, SHA-256 verified), so a re-run keeps the proxy pinned to the tested version (check `package.json` in `%LOCALAPPDATA%\gc2cc\npm\global\node_modules\@jeffreycao\copilot-api\`).
 
 > **Heads-up:** the upgrade stops the running service, swaps it, and restarts. There's a 1–3s window where `localhost:4141` is unreachable. Don't `ccp upgrade` while a long-running `claude` task is mid-flight.
 
@@ -276,7 +276,7 @@ Switches: `-Port`, `-ServiceName`, `-InstallDir`, `-NpmPackage`, `-NpmRegistry`,
 
 `-InstallClis` accepts a comma-separated list (`ccp`, `cxp`, `ccp,cxp`, or empty string for proxy-only). Without it, the installer prompts interactively. `-NonInteractive` skips the prompt and defaults to `ccp`.
 
-`-NpmPackage` defaults to `@jeffreycao/copilot-api@2.3.3`. Override it to pin another exact version or swap to a different fork without code changes.
+`-NpmPackage` defaults to the pinned owned release `2.10.1-gc2cc.1`. Override it alongside `-ProxyPackageSha256` to pin another owned release without code changes.
 
 ## Layout
 
