@@ -754,7 +754,8 @@ function Invoke-CodexWithModel($mainModel, $cfg, $passthrough, $stdinInput) {
     $contextBudget = Get-CodexContextBudget $meta
     $autoCompactLimit = if ($contextBudget) { $contextBudget.autoCompactLimit } else { $null }
     $codexArgs += @(Get-CodexContextArguments $meta)
-    if ($meta.maxOut) { $codexArgs += @("-c", "model_max_output_tokens=$($meta.maxOut)") }
+    # maxOut still reserves input capacity above; model_max_output_tokens is not
+    # a supported Codex config override and produces an ignored-setting warning.
     $bypassEnabled = [bool]$cfg.bypassPermissions
     if ($bypassEnabled) {
         $hasBypass = Test-HasCodexArg -argv $passthrough -names @('--dangerously-bypass-approvals-and-sandbox','--yolo')

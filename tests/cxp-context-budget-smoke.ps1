@@ -24,6 +24,9 @@ $script:fixtureModels = @(
     } } },
     @{ id = 'gpt-5.4'; capabilities = @{ limits = @{
         max_context_window_tokens = 1050000; max_prompt_tokens = 922000; max_output_tokens = 128000
+    } } },
+    @{ id = 'gemini-fixture'; capabilities = @{ limits = @{
+        max_context_window_tokens = 200000; max_prompt_tokens = 190000; max_output_tokens = 50000
     } } }
 )
 function Invoke-WebRequest {
@@ -38,6 +41,7 @@ function Invoke-WebRequest {
 $models = Get-AvailableModels
 $largeModel = $models | Where-Object id -eq 'gpt-5.5'
 Assert-Equal $largeModel.maxPrompt 1050000 'Provider input limit survives discovery'
+Assert-Equal $largeModel.maxOut 128000 'Provider output limit survives discovery'
 
 $budget = Get-CodexContextBudget $largeModel
 Assert-Equal $budget.contextWindow 1178000 'Real context window is preserved'
@@ -98,6 +102,33 @@ try {
     if ($script:capturedLaunchArguments -notcontains 'model_auto_compact_token_limit_scope="total"') { throw 'Actual launch excludes the prefix.' }
     if ($script:capturedLaunchArguments -notcontains 'model_context_window=1178000') { throw 'Actual launch changes the real window.' }
     if ($script:capturedLaunchArguments -notcontains 'app-server') { throw 'Launch dropped the requested native operation.' }
+    if (@($script:capturedLaunchArguments | Where-Object { $_ -match '^model_max_output_tokens\s*=' }).Count) { throw 'Actual launch passes an unsupported output-limit override.' }
+
+    # Exercise the actual launcher (not just its context helper) across vendors
+    # and both native dispatch paths. The codex stub never starts a model or API.
+    foreach ($case in @(
+        @{model='gpt-5.5';window=1178000;compact=840000;input=$null},
+        @{model='gemini-fixture';window=200000;compact=120000;input='fixture stdin'},
+        @{model='unknown-fixture';window=$null;compact=$null;input=$null}
+    )) {
+        try {
+            Invoke-CodexWithModel $case.model @{reasoningEfforts=@{};bypassPermissions=$false} @('app-server','--stdio') $case.input
+        } finally {
+            $env:CODEX_HOME = $savedCodeHome
+            $env:OPENAI_API_KEY = $savedApiKey
+        }
+        $actual = @($script:capturedLaunchArguments)
+        if (@($actual | Where-Object { $_ -match '^model_max_output_tokens\s*=' }).Count) { throw 'Unsupported override leaked into a vendor or stdin launch.' }
+        if ($actual -notcontains ('model="' + $case.model + '"')) { throw 'Launch changed the requested model identity.' }
+        if ($actual -notcontains 'app-server' -or $actual -notcontains '--stdio') { throw 'Launch changed native passthrough arguments.' }
+        if ($case.window) {
+            if ($actual -notcontains "model_context_window=$($case.window)") { throw 'Launch lost the provider context window.' }
+            if ($actual -notcontains "model_auto_compact_token_limit=$($case.compact)") { throw 'Launch no longer reserves provider output capacity.' }
+            if ($actual -notcontains 'model_auto_compact_token_limit_scope="total"') { throw 'Launch lost full-context compaction scope.' }
+        } elseif (@($actual | Where-Object { $_ -match '^model_(context_window|auto_compact_token_limit|auto_compact_token_limit_scope)=' }).Count) {
+            throw 'Missing model metadata must preserve native context defaults.'
+        }
+    }
 } finally {
     $resolvedTest = [IO.Path]::GetFullPath($testDirectory)
     $expectedParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
