@@ -362,17 +362,24 @@ function Get-ProxyTrustedNssm {
 
 function Get-ProxyServiceSetting {
     param([object] $Config, [string] $Setting)
-    $previous = $ErrorActionPreference
-    try { $ErrorActionPreference = 'Continue'; $result = (& (Get-ProxyTrustedNssm) get $Config.service_name $Setting 2>&1 | Out-String).Trim(); $code = $LASTEXITCODE }
-    finally { $ErrorActionPreference = $previous }
-    if ($code -ne 0) { throw "Unable to read proxy service $Setting" }
-    return $result
+    if ($Setting -cnotin @('Application', 'AppParameters', 'AppDirectory', 'AppStdout', 'AppStderr')) { throw 'Proxy service setting is not supported' }
+    $key = $null
+    try {
+        # NSSM emits UTF-16 to pipes; PowerShell's native decoder can insert NULs.
+        $key = Open-ProxyServiceParametersKey $Config -Writable $false
+        if (-not $key) { throw 'Proxy service parameter key is missing' }
+        $value = $key.GetValue($Setting, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $value -and $Setting -cin @('AppStdout', 'AppStderr')) { return '' }
+        if ($value -isnot [string] -or $key.GetValueKind($Setting) -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) { throw 'Proxy service setting is not a string' }
+        return $value
+    } catch { throw "Unable to read proxy service $Setting exactly" }
+    finally { if ($key) { $key.Dispose() } }
 }
 
 function Open-ProxyServiceParametersKey {
-    param([object] $Config)
+    param([object] $Config, [bool] $Writable = $true)
     if ($Config.service_name -isnot [string] -or $Config.service_name -notmatch '^[A-Za-z0-9_-]{1,256}$') { throw 'Proxy service name is invalid' }
-    return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$($Config.service_name)\Parameters", $true)
+    return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$($Config.service_name)\Parameters", $Writable)
 }
 
 function Set-ProxyServiceSetting {
