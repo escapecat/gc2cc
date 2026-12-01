@@ -26,7 +26,15 @@ $script:fixtureModels = @(
         max_context_window_tokens = 1050000; max_prompt_tokens = 922000; max_output_tokens = 128000
     } } }
 )
-function Invoke-WebRequest { return @{ Content = (@{ data = $script:fixtureModels } | ConvertTo-Json -Depth 10) } }
+function Invoke-WebRequest {
+    if ($args -contains '-Headers') {
+        $entries = @($script:fixtureModels | ForEach-Object {
+            @{slug=$_.id;display_name=$_.id;visibility='list';supported_in_api=$true;base_instructions='fixture instructions'}
+        })
+        return @{ Content = (@{ models = $entries } | ConvertTo-Json -Depth 10) }
+    }
+    return @{ Content = (@{ data = $script:fixtureModels } | ConvertTo-Json -Depth 10) }
+}
 $models = Get-AvailableModels
 $largeModel = $models | Where-Object id -eq 'gpt-5.5'
 Assert-Equal $largeModel.maxPrompt 1050000 'Provider input limit survives discovery'
@@ -49,11 +57,7 @@ $invalidRejected = $false
 try { Get-CodexContextBudget ([pscustomobject]@{ctx=100;maxOut=100}) | Out-Null } catch { $invalidRejected = $true }
 Assert-Equal $invalidRejected $true 'Impossible metadata fails closed'
 
-$baseModel = [pscustomobject]@{
-    slug = 'gpt-5.4'; display_name = 'GPT-5.4'; base_instructions = 'fixture instructions'
-    context_window = 272000; max_context_window = 272000; auto_compact_token_limit = 258400
-}
-$catalog = @(Merge-CodexCatalogModels @($baseModel) $models)
+$catalog = @(Merge-CodexCatalogModels @($models | ForEach-Object { $_.catalogModel }) $models)
 foreach ($meta in $models) {
     $entry = $catalog | Where-Object slug -eq $meta.id
     $expected = Get-CodexContextBudget $meta
