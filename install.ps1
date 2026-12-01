@@ -782,9 +782,24 @@ if ($env:USERPROFILE -ne $UserHome) {
 
 function Install-NpmCli {
     param([string]$Pkg, [string]$BinName, [switch]$Upgrade)
-    if (-not $Upgrade -and (Get-Command $BinName -ErrorAction SilentlyContinue)) {
-        Ok "$BinName CLI present: $((Get-Command $BinName).Source)"
+    $existingCmd = Join-Path $npmPrefixUser "$BinName.cmd"
+    if (-not (Test-Path -LiteralPath $existingCmd)) {
+        $found = Get-Command $BinName -ErrorAction SilentlyContinue
+        if ($found) { $existingCmd = $found.Source } else { $existingCmd = $null }
+    }
+    if (-not $Upgrade -and $existingCmd) {
+        Ok "$BinName CLI present: $existingCmd"
         return
+    }
+    if ($Upgrade -and $existingCmd -and $Pkg -match '@(\d+\.\d+\.\d+)$') {
+        $targetCliVersion = [version]$Matches[1]
+        try {
+            $verOut = (& $existingCmd --version 2>$null | Out-String)
+            if ($verOut -match '(\d+\.\d+\.\d+)' -and ([version]$Matches[1] -ge $targetCliVersion)) {
+                Ok "$BinName CLI ($($Matches[1])) already satisfies or exceeds pinned $targetCliVersion; keeping existing installation ($existingCmd)"
+                return
+            }
+        } catch {}
     }
     Info "Installing $Pkg globally (prefix=$npmPrefixUser, registry=$NpmRegistry)..."
     $cliLog = Join-Path $LogDir "npm-$BinName.log"
