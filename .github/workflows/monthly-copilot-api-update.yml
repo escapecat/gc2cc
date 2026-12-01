@@ -10,6 +10,7 @@ permissions:
   pull-requests: write
   actions: write
   pages: write
+  issues: write
 
 concurrency:
   group: validated-runtime-updates
@@ -30,6 +31,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22.23.4"
+
+      - name: Reconcile already-validated current Pages publication
+        shell: pwsh
+        run: node ./scripts/recover-pages-publication.mjs
 
       - name: Check for a validated owned proxy release
         id: version
