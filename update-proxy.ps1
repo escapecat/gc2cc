@@ -1,0 +1,274 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [string] $ConfigPath = (Join-Path $env:ProgramData 'gc2cc-updater\config.json'),
+    [switch] $CheckOnly,
+    [switch] $LibraryOnly
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Write-ProxyJson {
+    param([string] $Path, [object] $Value)
+    $temporary = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
+    else { [IO.File]::Move($temporary, $Path) }
+}
+
+function Assert-ProxyManifest {
+    param([object] $Manifest)
+    if ($Manifest.schema_version -ne 1 -or $Manifest.version -notmatch '^\d+\.\d+\.\d+-gc2cc\.\d+$') {
+        throw 'Unsupported proxy release manifest'
+    }
+    $expected = "https://github.com/escapecat/copilot-api/releases/download/gc2cc-v$($Manifest.version)/jeffreycao-copilot-api-$($Manifest.version).tgz"
+    if ($Manifest.package_url -cne $expected -or $Manifest.sha256 -notmatch '^[a-f0-9]{64}$' -or $Manifest.sha256 -eq ('0' * 64)) {
+        throw 'Proxy release origin, version, or SHA-256 is invalid'
+    }
+    if ($Manifest.node_version -notmatch '^\d+\.\d+\.\d+$' -or
+        $Manifest.node_url -cne "https://nodejs.org/dist/v$($Manifest.node_version)/node-v$($Manifest.node_version)-win-x64.zip" -or
+        $Manifest.node_sha256 -notmatch '^[a-f0-9]{64}$' -or $Manifest.node_sha256 -eq ('0' * 64)) {
+        throw 'Portable Node release origin or SHA-256 is invalid'
+    }
+}
+
+function Assert-ProxyDiscoveredIdentity {
+    param([object] $Pending, [object] $Manifest)
+    if ($Pending.schema_version -ne 1 -or $Pending.state -ne 'pending' -or
+        $Pending.version -cne $Manifest.version -or $Pending.sha256 -cne $Manifest.sha256) {
+        throw 'Proxy release identity changed since discovery; rediscovery is required before maintenance'
+    }
+}
+
+function Assert-ProxyChildPath {
+    param([string] $Root, [string] $Path)
+    $absoluteRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $absolutePath = [IO.Path]::GetFullPath($Path)
+    if (-not $absolutePath.StartsWith($absoluteRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Proxy path is outside the installation: $absolutePath"
+    }
+    return $absolutePath
+}
+
+function Set-ProxyProtectedDirectory {
+    param([string] $Path)
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+        $identity = New-Object Security.Principal.SecurityIdentifier($sid)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    $readers = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($readers, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Get-ProxyVersion {
+    param([object] $Config)
+    $pointer = Join-Path $Config.install_dir 'proxy-runtime.json'
+    if (Test-Path -LiteralPath $pointer) {
+        return (Get-Content -Raw -LiteralPath $pointer | ConvertFrom-Json).version
+    }
+    $package = Join-Path $Config.install_dir 'npm\global\node_modules\@jeffreycao\copilot-api\package.json'
+    if (Test-Path -LiteralPath $package) {
+        return (Get-Content -Raw -LiteralPath $package | ConvertFrom-Json).version
+    }
+    return ''
+}
+
+function Compare-ProxyVersion {
+    param([string] $Installed, [string] $Target)
+    if (-not $Installed) { return -1 }
+    if ($Installed -notmatch '^\d+\.\d+\.\d+(-gc2cc\.\d+)?$') { throw 'Installed proxy version is unrecognized; refusing an automatic replacement' }
+    $left = [version]($Installed.Replace('-gc2cc.', '.') -replace '^(\d+\.\d+\.\d+)$', '$1.0')
+    $right = [version]$Target.Replace('-gc2cc.', '.')
+    return $left.CompareTo($right)
+}
+
+function Get-VerifiedProxyDownload {
+    param([string] $Uri, [string] $Sha256, [string] $Destination)
+    if ((Test-Path -LiteralPath $Destination) -and (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -ieq $Sha256) { return }
+    $temporary = "$Destination.$([guid]::NewGuid().ToString('N')).download"
+    try {
+        Invoke-WebRequest -Uri $Uri -OutFile $temporary -UseBasicParsing -TimeoutSec 180
+        if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ine $Sha256) { throw 'Proxy or portable Node download SHA-256 mismatch' }
+        Move-Item -LiteralPath $temporary -Destination $Destination -Force
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    }
+}
+
+function Assert-ProxyIdle {
+    param([object] $Config)
+    $clients = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.Name -in @('codex.exe', 'claude.exe') -or
+        ($_.Name -in @('node.exe', 'bun.exe') -and $_.CommandLine -like '*--api-home*' -and $_.CommandLine -like '*copilot-api*')
+    })
+    if ($clients.Count) { throw "PROXY_WAITING_FOR_IDLE: $($clients.Count) native or managed-account process(es) still open" }
+}
+
+function Test-ProxyHealth {
+    param([object] $Config)
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        try {
+            $models = Invoke-RestMethod -Uri "http://127.0.0.1:$($Config.port)/v1/models" -TimeoutSec 2
+            if ($models.data -and @($models.data).Count -gt 0) { return }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    throw 'Proxy model health check failed'
+}
+
+function New-ProxyCandidate {
+    param([object] $Config, [object] $Manifest, [string] $StateDirectory)
+    $root = [IO.Path]::GetFullPath($Config.install_dir)
+    $runtimeRoot = Assert-ProxyChildPath $root (Join-Path $root 'proxy-runtimes')
+    New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null
+    Set-ProxyProtectedDirectory $runtimeRoot
+    $nodeRoot = Join-Path $runtimeRoot "node-v$($Manifest.node_version)-win-x64"
+    $prefix = Join-Path $runtimeRoot "$($Manifest.version)-$($Manifest.sha256.Substring(0,12))"
+    New-Item -ItemType Directory -Force -Path $prefix | Out-Null
+    $archive = Join-Path $runtimeRoot "node-$($Manifest.node_sha256).zip"
+    Get-VerifiedProxyDownload $Manifest.node_url $Manifest.node_sha256 $archive
+    $node = Join-Path $nodeRoot 'node.exe'
+    if (-not (Test-Path -LiteralPath $node)) { Expand-Archive -LiteralPath $archive -DestinationPath $runtimeRoot -Force }
+    if ((& $node --version) -cne "v$($Manifest.node_version)") { throw 'Portable Node version validation failed' }
+    $package = Join-Path $runtimeRoot "copilot-api-$($Manifest.sha256).tgz"
+    Get-VerifiedProxyDownload $Manifest.package_url $Manifest.sha256 $package
+    $entry = Join-Path $prefix 'node_modules\@jeffreycao\copilot-api\dist\main.js'
+    $npm = Join-Path $nodeRoot 'node_modules\npm\bin\npm-cli.js'
+    $npmLog = Join-Path $StateDirectory 'proxy-stage-npm.log'
+    $oldPath = $env:Path
+    $oldErrorPreference = $ErrorActionPreference
+    try {
+        $env:Path = "$nodeRoot;$oldPath"
+        $ErrorActionPreference = 'Continue'
+        & $node $npm install --global --prefix $prefix --registry $Config.npm_registry --no-fund --no-audit --ignore-scripts $package *> $npmLog
+        $npmExit = $LASTEXITCODE
+    } finally { $env:Path = $oldPath; $ErrorActionPreference = $oldErrorPreference }
+    if ($npmExit -ne 0) { throw "Candidate dependency installation failed; see $npmLog" }
+    $packageMetadata = Get-Content -Raw -LiteralPath (Join-Path $prefix 'node_modules\@jeffreycao\copilot-api\package.json') | ConvertFrom-Json
+    if ($packageMetadata.version -cne $Manifest.version -or -not (Test-Path -LiteralPath $entry)) { throw 'Candidate package version or entry validation failed' }
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $node $entry --api-home (Join-Path $StateDirectory 'candidate-check-home') --help *> (Join-Path $StateDirectory 'proxy-stage-check.log')
+        $checkExit = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $oldErrorPreference }
+    if ($checkExit -ne 0) { throw 'Candidate proxy cannot start on the portable Node runtime' }
+    return @{ node = $node; entry = $entry; prefix = $prefix }
+}
+
+function Get-ProxyServiceSetting {
+    param([object] $Config, [string] $Setting)
+    $result = (& (Join-Path $Config.install_dir 'bin\nssm.exe') get $Config.service_name $Setting | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Unable to read proxy service $Setting" }
+    return $result
+}
+
+function Set-ProxyServiceSetting {
+    param([object] $Config, [string] $Setting, [string] $Value)
+    & (Join-Path $Config.install_dir 'bin\nssm.exe') set $Config.service_name $Setting $Value | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Unable to set proxy service $Setting" }
+}
+
+function Stop-ProxyService {
+    param([object] $Config)
+    Stop-Service -Name $Config.service_name
+    (Get-Service -Name $Config.service_name).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+}
+
+function Start-ProxyService {
+    param([object] $Config)
+    Start-Service -Name $Config.service_name
+}
+
+function Invoke-ProxyUpdate {
+    param([object] $Config, [object] $Manifest, [string] $StateDirectory, [switch] $DiscoverOnly)
+    Assert-ProxyManifest $Manifest
+    $statusPath = Join-Path $StateDirectory 'proxy-update-status.json'
+    $pendingPath = Join-Path $StateDirectory 'pending-proxy-update.json'
+    $writeStatus = {
+        param([string] $State, [string] $Message = '')
+        Write-ProxyJson $statusPath @{ schema_version = 1; state = $State; version = $Manifest.version; sha256 = $Manifest.sha256; message = $Message; updated_at = [DateTime]::UtcNow.ToString('o') }
+    }
+    $comparison = Compare-ProxyVersion (Get-ProxyVersion $Config) $Manifest.version
+    if ($comparison -ge 0) {
+        if ($DiscoverOnly) {
+            Write-ProxyJson $pendingPath @{ schema_version = 1; state = 'up_to_date'; version = $Manifest.version; sha256 = $Manifest.sha256; updated_at = [DateTime]::UtcNow.ToString('o') }
+        } else {
+            Test-ProxyHealth $Config
+            & $writeStatus 'completed' 'The same or a newer proxy is already healthy; no downgrade performed.'
+        }
+        return 'up_to_date'
+    }
+    if ($DiscoverOnly) {
+        Write-ProxyJson $pendingPath @{ schema_version = 1; state = 'pending'; version = $Manifest.version; sha256 = $Manifest.sha256; updated_at = [DateTime]::UtcNow.ToString('o') }
+        return 'pending'
+    }
+    try {
+        Assert-ProxyIdle $Config
+        & $writeStatus 'staging'
+        $root = [IO.Path]::GetFullPath($Config.install_dir)
+        $candidate = New-ProxyCandidate $Config $Manifest $StateDirectory
+        $node = Assert-ProxyChildPath $root $candidate.node
+        $entry = Assert-ProxyChildPath $root $candidate.entry
+        $prefix = Assert-ProxyChildPath $root $candidate.prefix
+        Assert-ProxyIdle $Config
+        $previousApplication = Get-ProxyServiceSetting $Config 'Application'
+        $previousParameters = Get-ProxyServiceSetting $Config 'AppParameters'
+        $startIndex = $previousParameters.IndexOf(' start ', [StringComparison]::Ordinal)
+        if ($startIndex -lt 0) { throw 'Existing proxy service start arguments are unrecognized' }
+        $nextParameters = "`"$entry`"" + $previousParameters.Substring($startIndex)
+        $pointerPath = Join-Path $root 'proxy-runtime.json'
+        $previousPointer = if (Test-Path -LiteralPath $pointerPath) { Get-Content -Raw -LiteralPath $pointerPath | ConvertFrom-Json } else { $null }
+        $previous = @{ node = $previousApplication; parameters = $previousParameters; runtime = $previousPointer }
+        Write-ProxyJson (Join-Path $StateDirectory 'proxy-rollback.json') $previous
+        & $writeStatus 'switching'
+        try {
+            Stop-ProxyService $Config
+            Set-ProxyServiceSetting $Config 'Application' $node
+            Set-ProxyServiceSetting $Config 'AppParameters' $nextParameters
+            Start-ProxyService $Config
+            Test-ProxyHealth $Config
+            Write-ProxyJson $pointerPath @{ schema_version = 1; version = $Manifest.version; sha256 = $Manifest.sha256; node = $node; entry = $entry; prefix = $prefix }
+            & $writeStatus 'completed'
+        } catch {
+            $failure = $_
+            Stop-ProxyService $Config
+            Set-ProxyServiceSetting $Config 'Application' $previousApplication
+            Set-ProxyServiceSetting $Config 'AppParameters' $previousParameters
+            Start-ProxyService $Config
+            Test-ProxyHealth $Config
+            if ($previousPointer) { Write-ProxyJson $pointerPath $previousPointer }
+            elseif (Test-Path -LiteralPath $pointerPath) { Remove-Item -LiteralPath $pointerPath -Force }
+            throw "Candidate rolled back to the previous service: $failure"
+        }
+        return 'completed'
+    } catch {
+        if ($_ -match 'PROXY_WAITING_FOR_IDLE:') { & $writeStatus 'waiting_for_idle' ([string]$_); return 'waiting_for_idle' }
+        & $writeStatus 'failed' ([string]$_)
+        throw
+    }
+}
+
+if (-not $LibraryOnly) {
+    $stateDirectory = Split-Path -Parent ([IO.Path]::GetFullPath($ConfigPath))
+    $config = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
+    if ($config.pages_base_url -cne 'https://escapecat.github.io/gc2cc' -or $config.service_name -notmatch '^[A-Za-z0-9_-]+$' -or
+        [int]$config.port -lt 1 -or [int]$config.port -gt 65535 -or $config.npm_registry -notmatch '^https://') { throw 'Proxy updater configuration is invalid' }
+    $lockPath = Join-Path $stateDirectory 'proxy-discovery.lock'
+    if (-not $CheckOnly) { $lockPath = Join-Path $stateDirectory 'proxy-update.lock' }
+    $lock = $null
+    try {
+        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+        $manifest = Invoke-RestMethod -Uri "$($config.pages_base_url)/proxy-release.json" -TimeoutSec 30
+        if (-not $CheckOnly) {
+            $pending = Get-Content -Raw -LiteralPath (Join-Path $stateDirectory 'pending-proxy-update.json') | ConvertFrom-Json
+            Assert-ProxyDiscoveredIdentity $pending $manifest
+        }
+        $result = Invoke-ProxyUpdate $config $manifest $stateDirectory -DiscoverOnly:$CheckOnly
+        Write-Output $result
+        if ($result -eq 'waiting_for_idle') { exit 2 }
+    } finally { if ($lock) { $lock.Dispose() } }
+}

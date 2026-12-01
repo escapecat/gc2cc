@@ -1,4 +1,4 @@
-name: Monthly runtime updates
+name: Validated runtime updates
 
 on:
   schedule:
@@ -8,6 +8,12 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
+  pages: write
+
+concurrency:
+  group: validated-runtime-updates
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -36,6 +42,8 @@ jobs:
           $release = gh api repos/escapecat/copilot-api/releases/latest | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $release.tag_name -notmatch '^gc2cc-v(\d+\.\d+\.\d+-gc2cc\.\d+)$') { throw 'No validated owned proxy release found' }
           $latest = $Matches[1]
+          $validated = gh run list --repo escapecat/copilot-api --workflow gc2cc-release.yml --commit $release.target_commitish --status success --limit 1 --json headSha | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $validated -or $validated[0].headSha -cne $release.target_commitish) { throw 'Owned release source does not have a successful release validation run' }
           $assetName = "jeffreycao-copilot-api-$latest.tgz"
           $asset = $release.assets | Where-Object name -eq $assetName
           if (-not $asset -or -not ($release.assets | Where-Object name -eq "$assetName.sha256")) { throw 'Owned package or digest asset missing' }
@@ -52,11 +60,16 @@ jobs:
         run: |
           $current = '${{ steps.version.outputs.current }}'
           $latest = '${{ steps.version.outputs.latest }}'
-          foreach ($path in @('install.ps1', 'README.md')) {
+          foreach ($path in @('install.ps1', 'README.md', 'proxy-release.json')) {
             $source = Get-Content $path -Raw
             $updated = $source.Replace($current, $latest)
             if ($path -eq 'install.ps1') {
               $updated = [regex]::Replace($updated, "(\`$ProxyPackageSha256\s*=\s*')[a-fA-F0-9]{64}(')", ('${1}' + '${{ steps.version.outputs.digest }}' + '${2}'))
+            }
+            if ($path -eq 'proxy-release.json') {
+              $manifest = $updated | ConvertFrom-Json
+              $manifest.sha256 = '${{ steps.version.outputs.digest }}'
+              $updated = $manifest | ConvertTo-Json
             }
             if ($updated -eq $source) { throw "Expected version reference was not found in $path" }
             [IO.File]::WriteAllText((Resolve-Path $path), $updated, [Text.UTF8Encoding]::new($false))
@@ -70,6 +83,11 @@ jobs:
           ./tests/owned-proxy-package-smoke.ps1
           ./tests/monthly-owned-release-smoke.ps1
           ./tests/nssm-configuration-smoke.ps1
+          ./tests/runtime-updater-smoke.ps1
+          ./tests/proxy-updater-behavior.ps1
+          ./tests/cxp-context-budget-smoke.ps1
+          ./tests/cxp-model-catalog-smoke.ps1
+          powershell.exe -NoProfile -File ./tests/proxy-updater-behavior.ps1
 
       - name: Create or update pull request
         if: steps.version.outputs.available == 'true'
@@ -80,7 +98,8 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git checkout -B $env:UPDATE_BRANCH
-          git add install.ps1 README.md
+          $validatedBase = git rev-parse origin/main
+          git add install.ps1 README.md proxy-release.json
           git commit -m "chore: update copilot-api to $latest"
           git push --force-with-lease origin "HEAD:$env:UPDATE_BRANCH"
 
@@ -89,17 +108,18 @@ jobs:
             $body = @"
           ## Summary
           - update the pinned copilot-api package from $current to $latest
-          - install an immutable owned GitHub release and pin its SHA-256
+          - install a versioned owned GitHub release and pin its SHA-256
 
           ## Automated validation
           - install package smoke test
           - owned proxy origin, integrity, and cache tests
           - NSSM configuration smoke test
 
-          ## Manual validation required before merge
-          - isolated proxy install and service restart
-          - Codex Responses, tools, images, and session resume
-          - Mori app-server start and resume
+          ## Delivery
+          - exact candidate passes the full offline installer and updater behavior suite
+          - merge only if its tested main base is unchanged
+          - explicitly dispatch post-merge CI and Pages publication
+          - machines discover the manifest, then Mori drains idle runtime lanes before the fixed proxy-only task switches or rolls back
           "@
             gh pr create --base main --head $env:UPDATE_BRANCH `
               --title "chore: update copilot-api to $latest" `
@@ -107,9 +127,15 @@ jobs:
             $number = gh pr list --head $env:UPDATE_BRANCH --base main --state open --json number --jq '.[0].number'
           }
 
-          @{ reviewers = @('escapecat') } | ConvertTo-Json -Compress |
-            gh api "repos/${{ github.repository }}/pulls/$number/requested_reviewers" `
-              --method POST --input -
+          $currentBase = gh api 'repos/${{ github.repository }}/git/ref/heads/main' --jq '.object.sha'
+          if ($LASTEXITCODE -ne 0 -or $currentBase -cne $validatedBase) { throw 'Main changed during validation; refusing to merge an untested combined tree' }
+          $head = git rev-parse HEAD
+          gh pr merge $number --squash --match-head-commit $head
+          if ($LASTEXITCODE -ne 0) { throw 'Validated proxy update PR could not be merged' }
+          gh workflow run ci.yml --ref main
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to dispatch post-merge CI' }
+          gh api 'repos/${{ github.repository }}/pages/builds' --method POST
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to request Pages publication' }
 
   codex-update:
     runs-on: windows-latest

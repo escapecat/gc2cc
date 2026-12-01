@@ -17,8 +17,9 @@ $source = Get-Content -LiteralPath $updater -Raw
 foreach ($required in @(
     "'https://escapecat.github.io/gc2cc'",
     "Write-UpgradeStatus 'waiting_for_idle'",
-    "Write-UpgradeStatus 'up_to_date'",
-    "'-InstallClis', 'none', '-SkipAuth', '-SkipPath'"
+    "if (`$ProxyOnly)",
+    "'update-proxy.ps1'",
+    '-CheckOnly:$CheckOnly'
 )) {
     if (-not $source.Contains($required)) {
         throw "Updater is missing a required safety boundary: $required"

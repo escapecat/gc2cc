@@ -16,6 +16,7 @@ New-Item -ItemType Directory -Path $testRoot | Out-Null
 try {
     Copy-Item -LiteralPath (Join-Path $repoRoot 'install.ps1') -Destination (Join-Path $testRoot 'install.ps1')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination (Join-Path $testRoot 'README.md')
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'proxy-release.json') -Destination (Join-Path $testRoot 'proxy-release.json')
     Push-Location $testRoot
     try { Invoke-Expression $code } finally { Pop-Location }
     $updated = Get-Content -LiteralPath (Join-Path $testRoot 'install.ps1') -Raw
@@ -24,6 +25,8 @@ try {
         throw 'Update did not keep owned version and digest together'
     }
     if (-not (Get-Content -LiteralPath (Join-Path $testRoot 'README.md') -Raw).Contains($latest)) { throw 'Version documentation not updated' }
+    $manifest = Get-Content -LiteralPath (Join-Path $testRoot 'proxy-release.json') -Raw | ConvertFrom-Json
+    if ($manifest.version -ne $latest -or $manifest.sha256 -ne $digest -or -not $manifest.package_url.Contains("gc2cc-v$latest/jeffreycao-copilot-api-$latest.tgz")) { throw 'Manifest did not retain the same version and digest as the installer' }
     Write-Host 'monthly owned release version/digest update smoke test passed'
 } finally {
     $resolvedTestRoot = [IO.Path]::GetFullPath($testRoot)
