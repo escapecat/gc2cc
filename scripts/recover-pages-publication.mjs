@@ -72,15 +72,20 @@ async function readFacts() {
     pages: api(`repos/${repository}/pages`),
     builds: api(`repos/${repository}/pages/builds?per_page=10`),
     live: await onlineManifest(target),
-    intent: findIntent(target),
+    intent: null,
   };
 }
 async function main() {
   let facts;
   try {
     facts = await readFacts();
+    if (planPagesRecovery(facts) === 'recover') facts.intent = findIntent(facts.target);
     const state = await executePagesRecovery(facts, {
-      reread: readFacts,
+      reread: async () => {
+        const current = await readFacts();
+        if (planPagesRecovery(current) === 'recover') current.intent = findIntent(current.target);
+        return current;
+      },
       createIntent: () => api(`repos/${repository}/issues`, 'POST', {
         title: `Bounded Pages publication recovery ${facts.target.slice(0, 12)}`,
         body: `${marker(facts.target)}\nOne automatic publication-only attempt for validated main ${facts.target}. Manifest ${facts.manifest.version}/${facts.manifest.sha256}. No validation job is rerun. If this intent exists and publication remains incomplete, an owner must investigate; do not clear it automatically.`,
