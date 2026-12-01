@@ -195,8 +195,12 @@ function Get-ProxyVersion {
     if ($index -lt 0 -or $parameters.Substring(0, $index).Trim('"') -ine $legacy) { throw 'Legacy SCM package identity is unrecognized; refusing an automatic replacement' }
     $metadata = Join-Path (Split-Path -Parent (Split-Path -Parent $legacy)) 'package.json'
     if (-not (Test-Path -LiteralPath $metadata)) { throw 'Legacy package metadata is unavailable; refusing an automatic replacement' }
+    Assert-ProxyNoReparsePath $metadata
+    try { $version = [string](Get-Content -Raw -LiteralPath $metadata | ConvertFrom-Json).version }
+    catch { throw 'Legacy package metadata cannot be parsed; refusing an automatic replacement' }
+    if ($version -notmatch '^\d+\.\d+\.\d+(-gc2cc\.\d+)?$') { throw 'Legacy package version is unrecognized; refusing an automatic replacement' }
     # Legacy metadata can veto a downgrade, never supply privileged execution paths.
-    return [string](Get-Content -Raw -LiteralPath $metadata | ConvertFrom-Json).version
+    return $version
 }
 
 function Compare-ProxyVersion {

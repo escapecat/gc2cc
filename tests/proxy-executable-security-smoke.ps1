@@ -89,6 +89,12 @@ try {
     if ($script:stops -ne 0) { throw 'Legacy newer package reached service mutation' }
     Write-ProxyJson (Join-Path $legacyPackage 'package.json') @{ version = 'unrecognized' }
     Refuses { Invoke-ProxyUpdate $legacyConfig $manifest $state } 'version is unrecognized'
+    Write-ProxyJson (Join-Path $legacyPackage 'package.json') @{}
+    Refuses { Invoke-ProxyUpdate $legacyConfig $manifest $state } 'version is unrecognized'
+    [IO.File]::WriteAllText((Join-Path $legacyPackage 'package.json'), 'private-malformed-fixture-do-not-echo')
+    Refuses { Invoke-ProxyUpdate $legacyConfig $manifest $state } 'metadata cannot be parsed'
+    $failure = Get-Content -Raw -LiteralPath (Join-Path $state 'proxy-update-status.json')
+    if ($failure.Contains('private-malformed-fixture-do-not-echo') -or $script:stops -ne 0) { throw 'Legacy metadata refusal leaks contents or mutates a service' }
     $script:badOwner = Join-Path $state 'config.json'
     Write-ProxyJson $script:badOwner $legacyConfig
     Refuses { Invoke-ProxyMaintenance $script:badOwner } 'untrusted owner'
