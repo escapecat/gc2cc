@@ -92,6 +92,12 @@ minimal process attestation, never raw command lines or credentials.
 Service settings are read exactly from the fixed existing service registry key,
 without environment expansion or a native-output decoder. This preserves Unicode,
 quotes, whitespace and rollback values on Windows PowerShell 5.1 as well as PowerShell 7.
+The known first `.3` attempt that failed solely while decoding legacy service
+arguments can be readmitted once by the corrected updater. This requires the exact
+release digest, failed message and first-attempt receipt. Before further work it
+durably creates a non-overwritable claim in the private snapshot directory, retaining
+the original failure bytes. Other permanent failures, switching/unknown outcomes,
+and already-consumed or partial claims remain closed; discovery never resets them.
 New service logs live in protected `service-logs` below the updater state root:
 SYSTEM/Administrators have full access and only the exact installing user has
 read access. Old SCM log paths are restored only for the accepted legacy rollback.

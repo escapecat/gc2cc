@@ -68,12 +68,47 @@ function Write-ProxyFailure {
     return $state
 }
 
+function Test-ProxyLegacyServiceReadFailure {
+    param([object] $Status, [object] $Identity)
+    return (($Status.schema_version -is [int] -or $Status.schema_version -is [long]) -and $Status.schema_version -eq 1 -and
+        ($Status.attempts -is [int] -or $Status.attempts -is [long]) -and $Status.state -ceq 'failed' -and $Status.attempts -eq 1 -and
+        $Status.version -ceq '2.10.1-gc2cc.3' -and $Status.sha256 -ceq '42304058b77bf3c219a242766ddb439e342723b345fe1d3c781cbff7c2767316' -and
+        $Status.version -ceq $Identity.version -and $Status.sha256 -ceq $Identity.sha256 -and
+        $Status.message -ceq 'Existing proxy service start arguments are unrecognized')
+}
+
+function Save-ProxyServiceReadRecoveryClaim {
+    param([string] $StatusPath)
+    $stateDirectory = Split-Path -Parent ([IO.Path]::GetFullPath($StatusPath))
+    Assert-ProxyProtectedPath $StatusPath $stateDirectory | Out-Null
+    $directory = Get-ProxyPrivateStateDirectory $stateDirectory
+    $claim = Join-Path $directory 'legacy-service-read-recovery-v1.json'
+    Assert-ProxyNoReparsePath $claim
+    if ((Get-Item -LiteralPath $StatusPath).Length -gt 65536) { throw 'Legacy proxy failure receipt is too large' }
+    $original = [IO.File]::ReadAllBytes($StatusPath)
+    if ($original.Length -gt 65536) { throw 'Legacy proxy failure receipt is too large' }
+    $record = @{ schema_version = 1; kind = 'legacy-nssm-utf16-v1'; claimed_at = (Get-ProxyUtcNow).ToString('o'); original_status_base64 = [Convert]::ToBase64String($original) }
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Compress))
+    $stream = $null
+    try {
+        # CreateNew and durable flush consume this exact pre-switch recovery once.
+        $stream = [IO.File]::Open($claim, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } catch { throw 'Legacy proxy recovery was already claimed or could not be claimed durably; automatic replay is forbidden' }
+    finally { if ($stream) { $stream.Dispose() } }
+}
+
 function Get-ProxyAttemptNumber {
     param([string] $Path, [object] $Identity)
     if (-not (Test-Path -LiteralPath $Path)) { return 1 }
     $previous = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
     if ($previous.version -cne $Identity.version -or $previous.sha256 -cne $Identity.sha256) { return 1 }
-    if ($previous.state -in @('staging', 'switching', 'failed')) { throw 'Previous proxy attempt is terminal or uncertain; automatic replay is forbidden' }
+    if (Test-ProxyLegacyServiceReadFailure $previous $Identity) {
+        Save-ProxyServiceReadRecoveryClaim $Path
+        return 2
+    }
+    if ($previous.state -notin @('completed', 'up_to_date', 'retryable_failed', 'waiting_for_idle')) { throw 'Previous proxy attempt is terminal or uncertain; automatic replay is forbidden' }
     if ($previous.state -eq 'retryable_failed') {
         if ($previous.attempts -notin @(1, 2, 3, 4)) { throw 'Invalid proxy retry status; refusing an automatic replay' }
         $retryAfter = Convert-ProxyTimestamp $previous.retry_after
