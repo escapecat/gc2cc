@@ -29,7 +29,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "22"
+          node-version: "22.23.4"
 
       - name: Check for a validated owned proxy release
         id: version
@@ -53,6 +53,21 @@ jobs:
           "latest=$latest" >> $env:GITHUB_OUTPUT
           $available = ([version]($latest.Replace('-gc2cc.', '.')) -gt [version]($current.Replace('-gc2cc.', '.'))).ToString().ToLowerInvariant()
           "available=$available" >> $env:GITHUB_OUTPUT
+
+      - name: Verify the exact release with the real Windows offline global consumer
+        if: steps.version.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.latest }}'
+          $digest = '${{ steps.version.outputs.digest }}'
+          $assetName = "jeffreycao-copilot-api-$version.tgz"
+          $directory = Join-Path $env:RUNNER_TEMP ('gc2cc-release-consumer-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          $archive = Join-Path $directory $assetName
+          Invoke-WebRequest -Uri "https://github.com/escapecat/copilot-api/releases/download/gc2cc-v$version/$assetName" -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $digest) { throw 'Downloaded owned release asset does not match the GitHub asset digest' }
+          node ./scripts/verify-owned-proxy-consumer.mjs $archive $version $digest
+          if ($LASTEXITCODE -ne 0) { throw 'Exact release failed the real Windows consumer gate; manifest promotion is forbidden' }
 
       - name: Update the pinned version
         if: steps.version.outputs.available == 'true'
@@ -82,6 +97,7 @@ jobs:
           ./tests/install-package-smoke.ps1
           ./tests/owned-proxy-package-smoke.ps1
           ./tests/monthly-owned-release-smoke.ps1
+          node ./tests/windows-consumer-gate-smoke.mjs
           ./tests/nssm-configuration-smoke.ps1
           ./tests/runtime-updater-smoke.ps1
           ./tests/proxy-updater-behavior.ps1
@@ -114,6 +130,8 @@ jobs:
           - install package smoke test
           - owned proxy origin, integrity, and cache tests
           - NSSM configuration smoke test
+          - exact release SHA-256 and real Windows Node22/npm10 offline global install with an empty private cache
+          - every installed runtime node path/version matches the packaged shrinkwrap, with no missing or extra nodes
 
           ## Delivery
           - exact candidate passes the full offline installer and updater behavior suite

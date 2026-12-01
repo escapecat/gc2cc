@@ -3,6 +3,9 @@ param()
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $workflow = Get-Content -LiteralPath (Join-Path $repoRoot '.github/workflows/monthly-copilot-api-update.yml') -Raw
+$gateIndex = $workflow.IndexOf('- name: Verify the exact release with the real Windows offline global consumer')
+$editIndex = $workflow.IndexOf('- name: Update the pinned version')
+if ($gateIndex -lt 0 -or $gateIndex -ge $editIndex -or -not $workflow.Contains('node ./scripts/verify-owned-proxy-consumer.mjs $archive $version $digest') -or -not $workflow.Contains('Get-FileHash -LiteralPath $archive -Algorithm SHA256')) { throw 'Real Windows release consumer gate must precede every manifest promotion' }
 $match = [regex]::Match($workflow, '(?s)- name: Update the pinned version.*?run: \|\r?\n(?<code>.*?)(?=\r?\n      - name: Run offline smoke tests)')
 if (-not $match.Success) { throw 'Owned release update step missing' }
 $code = $match.Groups['code'].Value -replace '(?m)^          ', ''
