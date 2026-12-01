@@ -20,7 +20,7 @@
 #     "bypassPermissions": true             // pass --dangerously-skip-permissions
 #   }
 
-$base       = 'http://localhost:4141'
+$base       = 'http://127.0.0.1:4141'
 $pagesBase  = 'https://escapecat.github.io/gc2cc'
 $configPath = Join-Path $HOME '.local\share\gc2cc\ccp.json'
 $script:ccpPipelineInput = if ($MyInvocation.ExpectingInput) { @($input) } else { $null }
