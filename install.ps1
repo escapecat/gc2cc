@@ -26,8 +26,8 @@ param(
     [int]    $Port         = 4141,
     [string] $ServiceName  = 'gc2cc-copilot-api',
     [string] $InstallDir   = (Join-Path $env:LOCALAPPDATA 'gc2cc'),
-    [string] $NpmPackage   = 'https://github.com/escapecat/copilot-api/releases/download/gc2cc-v2.3.3-gc2cc.1/jeffreycao-copilot-api-2.3.3-gc2cc.1.tgz',
-    [string] $ProxyPackageSha256 = 'adab5f8fbf52362d9f84b2aa9e351a19e00ac6456edc4253895f1777c2d7dbfe',
+    [string] $NpmPackage   = 'https://github.com/escapecat/copilot-api/releases/download/gc2cc-v2.10.1-gc2cc.1/jeffreycao-copilot-api-2.10.1-gc2cc.1.tgz',
+    [string] $ProxyPackageSha256 = '27a7c35f35a4f6012f6a914cae5ebf63969892b0f51a70c8b12cec3586b5704e',
     [string] $CodexPackage = '@openai/codex@0.149.1',
     [string] $NpmRegistry  = '',
     [string] $PagesBaseUrl = 'https://escapecat.github.io/gc2cc',
@@ -400,6 +400,21 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
         throw 'Native agent sessions are still open. Finish current work and use the Mori device upgrade flow, or close CXP/CCP before retrying. The installed proxy was not changed.'
     }
 }
+$existingProxyDir = Join-Path $NpmGlobal 'node_modules\@jeffreycao\copilot-api'
+$proxyBackupDir = $null
+if (Test-Path -LiteralPath $existingProxyDir) {
+    $prevVer = 'unknown'
+    $prevPkgFile = Join-Path $existingProxyDir 'package.json'
+    if (Test-Path -LiteralPath $prevPkgFile) {
+        try { $prevVer = (Get-Content -LiteralPath $prevPkgFile -Raw | ConvertFrom-Json).version } catch {}
+    }
+    $backupStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $proxyBackupRoot = Join-Path $InstallDir 'backups'
+    New-Item -ItemType Directory -Force -Path $proxyBackupRoot | Out-Null
+    $proxyBackupDir = Join-Path $proxyBackupRoot ("copilot-api-$prevVer-$backupStamp")
+    Copy-Item -LiteralPath $existingProxyDir -Destination $proxyBackupDir -Recurse -Force
+    Info "Backed up previous copilot-api ($prevVer) to $proxyBackupDir"
+}
 Info "Installing $NpmPackage into $NpmGlobal (registry=$NpmRegistry) ..."
 # --prefix scopes the global install to our directory. --no-fund/--no-audit
 # drop the well-known noise; -s would ALSO swallow the real failure reason, so
@@ -437,6 +452,12 @@ if ($npmExit -ne 0) {
     Write-Host '---- npm install output ----' -ForegroundColor DarkGray
     $npmOutput | ForEach-Object { Write-Host $_ }
     Write-Host '----------------------------' -ForegroundColor DarkGray
+    if ($proxyBackupDir -and (Test-Path -LiteralPath $proxyBackupDir)) {
+        Warn "Restoring previous copilot-api from $proxyBackupDir after npm install failure..."
+        Remove-Item -LiteralPath $existingProxyDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path (Split-Path $existingProxyDir) | Out-Null
+        Copy-Item -LiteralPath $proxyBackupDir -Destination $existingProxyDir -Recurse -Force
+    }
     Die "npm install $NpmPackage failed (exit=$npmExit). Full npm output: $npmLog"
 }
 
@@ -660,6 +681,15 @@ for ($i = 0; $i -lt 60; $i++) {
     } catch { Start-Sleep -Milliseconds 500 }
 }
 if (-not $ready) {
+    if ($proxyBackupDir -and (Test-Path -LiteralPath $proxyBackupDir)) {
+        Warn "New proxy failed health check; rolling back to $proxyBackupDir..."
+        try { & $nssm stop $ServiceName confirm | Out-Null } catch {}
+        Start-Sleep -Milliseconds 500
+        Remove-Item -LiteralPath $existingProxyDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path (Split-Path $existingProxyDir) | Out-Null
+        Copy-Item -LiteralPath $proxyBackupDir -Destination $existingProxyDir -Recurse -Force
+        try { Start-Service -Name $ServiceName } catch {}
+    }
     Warn "Service did not become reachable on port $Port within 30s. Check logs:"
     Warn "  $LogDir\copilot-api.log"
     Die  "Service '$ServiceName' is registered but not responding."
@@ -714,6 +744,32 @@ Register-ScheduledTask `
     -Description 'Upgrade the fixed gc2cc runtime after an explicit Mori approval.' `
     -Force | Out-Null
 Ok "Privileged runtime updater registered: $updaterTaskPath$updaterTaskName"
+
+$autoUpdateTaskName = 'auto-update-proxy'
+$autoUpdateAction = New-ScheduledTaskAction `
+    -Execute 'powershell.exe' `
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$updaterScript`" -ProxyOnly"
+$autoUpdateTrigger = New-ScheduledTaskTrigger -Daily -At '04:15'
+$autoUpdatePrincipal = New-ScheduledTaskPrincipal `
+    -UserId 'NT AUTHORITY\SYSTEM' `
+    -LogonType ServiceAccount `
+    -RunLevel Highest
+$autoUpdateSettings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Hours 1) `
+    -MultipleInstances IgnoreNew `
+    -StartWhenAvailable
+Register-ScheduledTask `
+    -TaskName $autoUpdateTaskName `
+    -TaskPath $updaterTaskPath `
+    -Action $autoUpdateAction `
+    -Trigger $autoUpdateTrigger `
+    -Principal $autoUpdatePrincipal `
+    -Settings $autoUpdateSettings `
+    -Description 'Daily idle-safe proxy auto-update for gc2cc copilot-api (SHA-256 verified, rollback on failure).' `
+    -Force | Out-Null
+Ok "Daily proxy auto-updater registered: $updaterTaskPath$autoUpdateTaskName"
 
 # ---------- 8. Claude Code CLI ----------
 # We're elevated here, so plain `npm install -g` would land in the admin
