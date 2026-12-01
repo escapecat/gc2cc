@@ -211,32 +211,18 @@ function Test-Proxy {
 }
 
 function Restart-ProxyWithNssm {
-    $nssm = Join-Path $env:LOCALAPPDATA 'gc2cc\bin\nssm.exe'
-    if (-not (Test-Path $nssm)) {
-        Write-Warning "[ccp] nssm.exe not found at $nssm; cannot restart $proxyService"
-        return $false
-    }
-
-    Write-Host "[ccp] trying NSSM restart/start for $proxyService..." -ForegroundColor Yellow
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    Write-Host "[ccp] trying Windows service control for $proxyService..." -ForegroundColor Yellow
     try {
-        foreach ($action in @('restart', 'start')) {
-            & $nssm $action $proxyService 2>&1 | Out-Host
-            if ($LASTEXITCODE -eq 0) { return $true }
-        }
-    } finally {
-        $ErrorActionPreference = $prev
-    }
-
-    Write-Host "[ccp] NSSM restart needs elevation; requesting UAC..." -ForegroundColor Yellow
+        if ((Get-Service -Name $proxyService -ErrorAction Stop).Status -eq 'Running') { Restart-Service -Name $proxyService -ErrorAction Stop }
+        else { Start-Service -Name $proxyService -ErrorAction Stop }
+        return $true
+    } catch { }
+    Write-Host "[ccp] service control needs elevation; requesting UAC..." -ForegroundColor Yellow
     try {
-        $nssmEsc = $nssm -replace "'", "''"
         $serviceEsc = $proxyService -replace "'", "''"
-        # Propagate NSSM's final exit code to this process. Start-Process itself
-        # succeeds as soon as the elevated child launches, even if NSSM fails.
-        $cmd = "& '$nssmEsc' restart '$serviceEsc'; if (`$LASTEXITCODE -ne 0) { & '$nssmEsc' start '$serviceEsc' }; exit `$LASTEXITCODE"
-        $restartProcess = Start-Process (Get-WindowsPowerShellExe) -Verb RunAs -Wait -PassThru -ArgumentList @(
+        $cmd = "try { if ((Get-Service -Name '$serviceEsc').Status -eq 'Running') { Restart-Service -Name '$serviceEsc' -ErrorAction Stop } else { Start-Service -Name '$serviceEsc' -ErrorAction Stop }; exit 0 } catch { exit 1 }"
+        $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $restartProcess = Start-Process $powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
             '-NoProfile',
             '-ExecutionPolicy', 'Bypass',
             '-Command', $cmd

@@ -6,8 +6,18 @@ $repo = Split-Path -Parent $PSScriptRoot
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $repo 'proxy-release.json') | ConvertFrom-Json
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('gc2cc-proxy-behavior-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
-$config = @{ install_dir = (Join-Path $testRoot 'installation'); user_home = (Join-Path $testRoot 'fixture user'); port = 4141; service_name = 'fixture'; npm_registry = 'https://example.invalid/'; pages_base_url = 'https://escapecat.github.io/gc2cc' }
+$config = @{ install_dir = (Join-Path $testRoot 'installation'); user_home = (Join-Path $testRoot 'fixture user'); owner_sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; port = 4141; service_name = 'fixture'; npm_registry = 'https://example.invalid/'; pages_base_url = 'https://escapecat.github.io/gc2cc' }
 New-Item -ItemType Directory -Path $config.install_dir | Out-Null
+$script:fixtureProgramRoot = Join-Path $testRoot 'protected-program'
+function Get-ProxyProgramRoot { return $script:fixtureProgramRoot }
+function Assert-ProxyProtectedPath { param($Path, $Root) return $Path }
+function Assert-ProxyOriginalService { param($Config, $Parameters, $Directory) return 'legacy-nssm.exe' }
+function Set-ProxyServiceImagePath { param($Config) $script:events += 'protected-service-image' }
+function Get-ProxyRuntimeAttestation {
+    param($Config, $Node, $Entry)
+    if ($script:failAttestation) { $script:failAttestation = $false; throw 'fixture runtime process identity mismatch' }
+    return @{ verified = $true; pid = 123; executable = $Node; entry = $Entry; service_pid = 122; verified_at = (Get-ProxyUtcNow).ToString('o') }
+}
 $proxyConfigPath = Join-Path $config.user_home '.local\share\copilot-api\config.json'
 New-Item -ItemType Directory -Path (Split-Path -Parent $proxyConfigPath) -Force | Out-Null
 $originalConfigBytes = [Text.UTF8Encoding]::new($true).GetPreamble() + [Text.Encoding]::UTF8.GetBytes("{`r`n  `"fixture`": `"original`"`r`n}`r`n")
@@ -23,12 +33,18 @@ $script:fetchFailure = $false
 $script:fetchOtherIdentity = $false
 $script:fakeNow = [DateTimeOffset]::UtcNow
 $script:stageFailure = $false
+$script:failAttestation = $false
 $script:currentApplication = 'C:\original\node.exe'
 $script:migrateConfig = $false
 $script:expectRestoredConfig = $false
 $script:snapshotAcls = @()
+$script:logAcls = @()
 $script:customHomeEnvironment = $false
-function Set-Acl { param($LiteralPath, $AclObject) $script:snapshotAcls += ,$AclObject }
+function Set-Acl {
+    param($LiteralPath, $AclObject)
+    if ($LiteralPath -like '*proxy-config-snapshots*') { $script:snapshotAcls += ,$AclObject }
+    elseif ($LiteralPath -like '*service-logs*') { $script:logAcls += ,$AclObject }
+}
 function Get-ProxyServiceEnvironment {
     param($Config)
     $extra = @("USERPROFILE=$($Config.user_home)", "HOME=$($Config.user_home)")
@@ -46,11 +62,13 @@ function New-ProxyCandidate {
     param($Config, $Manifest, $StateDirectory)
     $script:events += 'stage'
     if ($script:stageFailure) { throw 'PROXY_RETRYABLE: fixture dependency download failed before service mutation' }
-    return @{ node = (Join-Path $Config.install_dir 'new-node.exe'); entry = (Join-Path $Config.install_dir 'new-main.js'); prefix = (Join-Path $Config.install_dir 'new-prefix') }
+    $runtimeRoot = Get-ProxyRuntimeRoot
+    return @{ node = (Join-Path $runtimeRoot 'new-node.exe'); entry = (Join-Path $runtimeRoot 'new-prefix\main.js'); prefix = (Join-Path $runtimeRoot 'new-prefix') }
 }
 function Get-ProxyServiceSetting {
     param($Config, $Setting)
     if ($Setting -eq 'Application') { return 'C:\original\node.exe' }
+    if ($Setting -eq 'AppDirectory') { return $Config.install_dir }
     return 'C:\original\main.js start --port 4141 --host 127.0.0.1'
 }
 function Set-ProxyServiceSetting {
@@ -161,13 +179,15 @@ try {
     $script:migrateConfig = $true
     Assert-Equal (Invoke-ProxyUpdate $config $manifest $testRoot) 'completed' 'healthy candidate'
     Assert-Equal ([IO.File]::ReadAllText($proxyConfigPath)) '{"migrated":true}' 'successful switch keeps migrated config'
-    $pointerPath = Join-Path $config.install_dir 'proxy-runtime.json'
+    $pointerPath = Join-Path $testRoot 'proxy-runtime.json'
     $pointer = Get-Content -Raw -LiteralPath $pointerPath | ConvertFrom-Json
     Assert-Equal $pointer.version $manifest.version 'healthy pointer'
     Assert-Equal $pointer.sha256 $manifest.sha256 'healthy hash'
     if (-not ($script:events -match '--host 127.0.0.1')) { throw 'switch discarded existing service options' }
     $completed = Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json
     Assert-Equal $completed.state 'completed' 'completion status'
+    Assert-Equal $completed.runtime_attestation.verified $true 'completion requires exact process attestation'
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $config.install_dir 'proxy-runtime.json')) $false 'SYSTEM never writes a user-directory authority pointer'
     if (-not $completed.updated_at -or $completed.sha256 -ne $manifest.sha256) { throw 'completion lacks fresh bound identity' }
 
     $oldPointer = @{ version = '2.3.3-gc2cc.1'; sha256 = ('2' * 64); node = 'old-node'; entry = 'old-entry'; prefix = 'old-prefix' }
@@ -180,7 +200,7 @@ try {
     if (-not ($script:events -contains 'Application=C:\original\node.exe') -or -not ($script:events -contains 'AppParameters=C:\original\main.js start --port 4141 --host 127.0.0.1')) { throw 'rollback did not restore both service settings' }
     Assert-Equal ((Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json).state) 'failed' 'rollback remains an explicit failure'
     Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($proxyConfigPath))) ([Convert]::ToBase64String($originalConfigBytes)) 'failed switch restores config BOM and line endings'
-    $snapshot = (Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-rollback.json') | ConvertFrom-Json).config_snapshot
+    $snapshot = (Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-config-snapshots\proxy-rollback.json') | ConvertFrom-Json).config_snapshot
     [IO.File]::WriteAllText($snapshot.backup, 'corrupted fixture backup')
     try { Restore-ProxyConfigSnapshot $config $snapshot; throw 'accepted corrupt config backup' } catch { if ($_ -notmatch 'integrity check failed') { throw } }
     Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($proxyConfigPath))) ([Convert]::ToBase64String($originalConfigBytes)) 'corrupt backup cannot overwrite config'
@@ -190,12 +210,24 @@ try {
         $allowed = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
         Assert-Equal (($allowed | Sort-Object) -join ',') 'S-1-5-18,S-1-5-32-544' 'config snapshots permit only SYSTEM and administrators'
     }
+    foreach ($acl in $script:logAcls) {
+        $rules = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
+        $allowed = @($rules | ForEach-Object { $_.IdentityReference.Value })
+        Assert-Equal (($allowed | Sort-Object) -join ',') ((@('S-1-5-18','S-1-5-32-544',$config.owner_sid) | Sort-Object) -join ',') 'service log reader is the exact installation owner, not Users'
+        $ownerRule = @($rules | Where-Object { $_.IdentityReference.Value -eq $config.owner_sid })[0]
+        Assert-Equal ([bool]($ownerRule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Write)) $false 'log reader cannot write logs'
+    }
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $testRoot 'proxy-rollback.json')) $false 'raw SCM arguments are never written to user-readable state root'
     $script:expectRestoredConfig = $false
     Remove-Item -LiteralPath $proxyConfigPath
     $script:failHealth = $true
     try { Invoke-ProxyUpdate $config $manifest $testRoot; throw 'accepted failed absent-config switch' } catch { if ($_ -notmatch 'rolled back') { throw } }
     Assert-Equal (Test-Path -LiteralPath $proxyConfigPath) $false 'rollback restores original config absence'
     Assert-Equal ([IO.File]::ReadAllText($tokenPath)) 'fixture token must never change' 'absence rollback deletes only exact config file'
+    $script:failAttestation = $true
+    try { Invoke-ProxyUpdate $config $manifest $testRoot; throw 'accepted unverified listener identity' } catch { if ($_ -notmatch 'rolled back') { throw } }
+    Assert-Equal ((Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json).state) 'failed' 'HTTP health without process identity cannot complete'
+    Assert-Equal ((Get-Content -Raw -LiteralPath $pointerPath | ConvertFrom-Json).version) $oldPointer.version 'attestation failure retains previous runtime authority'
 
     $script:events = @(); $script:installed = '3.0.0'
     Assert-Equal (Invoke-ProxyUpdate $config $manifest $testRoot -DiscoverOnly) 'up_to_date' 'no downgrade discovery'
