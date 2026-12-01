@@ -8,7 +8,8 @@ New-Item -ItemType Directory -Path $temporary | Out-Null
 $serverPath = Join-Path $PSScriptRoot 'fixtures\ipv4-loopback-server.mjs'
 $output = Join-Path $temporary 'server.out'
 $errorsPath = Join-Path $temporary 'server.err'
-$server = Start-Process -FilePath (Get-Command node -CommandType Application).Source -ArgumentList @('"' + $serverPath + '"') -WindowStyle Hidden -PassThru -RedirectStandardOutput $output -RedirectStandardError $errorsPath
+$node = Get-Command node -CommandType Application | Select-Object -First 1
+$server = Start-Process -FilePath $node.Source -ArgumentList @('"' + $serverPath + '"') -WindowStyle Hidden -PassThru -RedirectStandardOutput $output -RedirectStandardError $errorsPath
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     $port = 0
