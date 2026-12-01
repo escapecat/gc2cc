@@ -242,47 +242,42 @@ function Get-ModelRank($id) {
     return $tier * 10000 + (1000 - $major * 100 - $minor)
 }
 
-# Same filter rules as ccp -- the upstream /v1/models is shared. Additional cxp-
-# only filter: drop models that don't expose an OpenAI `/v1/responses` endpoint
-# (Anthropic-native models do not), since `wire_api = "chat"` is no longer
-# supported by codex.
+# The proxy owns native and translated Responses compatibility, not vendor names.
+function Get-ProxyCodexCatalog {
+    $raw = (Invoke-WebRequest "$base/v1/models" -Headers @{'User-Agent'='codex_cli_rs/gc2cc'} -TimeoutSec 10 -UseBasicParsing -ErrorAction Stop).Content
+    if ($raw.Length -gt 5MB) { throw '[cxp] Proxy model catalog exceeds 5MB.' }
+    $catalog = $raw | ConvertFrom-Json
+    if (-not $catalog.models) { throw '[cxp] Proxy did not provide a Codex-compatible model catalog.' }
+    $seen = @{}
+    $catalog.models = @($catalog.models | Where-Object {
+        $id = [string]$_.slug
+        if (-not $id -or $seen.ContainsKey($id)) { return $false }
+        $seen[$id] = $true
+        $_.visibility -eq 'list' -and $_.supported_in_api -ne $false
+    })
+    if (-not $catalog.models.Count) { throw '[cxp] Proxy has no selectable Codex-compatible models.' }
+    return $catalog
+}
+
 function Get-AvailableModels {
     $raw = (Invoke-WebRequest "$base/v1/models" -TimeoutSec 4 -UseBasicParsing).Content
-    $drop = @(
-        '^accounts/msft/',
-        '^text-embedding-',
-        '-embedding\b', '-inference$',
-        '^gpt-3\.5', '^gpt-4-0', '^gpt-4-o-',
-        '^gpt-4o-2024-', '^gpt-4o-mini-2024-', '^gpt-4\.1-2025-',
-        '^gpt-4$',
-        '^gpt-41-copilot$',
-        '^claude-',                        # cxp-only: no /v1/responses for Claude
-        '^lark-',                          # router shim, not chat
-        '^gemini-2\.5-'
-    )
-    $dropOwners  = @('Experimental','Fireworks')
-    $stripSuffix = '(?:\[1m\]|-1m(?:-internal)?|-(high|xhigh))$'
-
-    $entries = ($raw | ConvertFrom-Json).data | ForEach-Object {
-        if ($dropOwners -contains $_.owned_by) { return }
-        foreach ($p in $drop) { if ($_.id -match $p) { return } }
-        $clean = $_.id
-        while ($clean -match $stripSuffix) { $clean = $clean -replace $stripSuffix, '' }
+    $metadataById = @{}
+    foreach ($entry in ($raw | ConvertFrom-Json).data) { $metadataById[[string]$entry.id] = $entry }
+    $catalog = Get-ProxyCodexCatalog
+    $entries = $catalog.models | ForEach-Object {
+        $meta = $metadataById[[string]$_.slug]
+        if ($meta.capabilities.type -eq 'embeddings' -or $meta.capabilities.supports.tool_calls -eq $false) { return }
         [pscustomobject]@{
-            id      = $clean
-            owner   = $_.owned_by
-            efforts = $_.capabilities.supports.reasoning_effort
-            ctx     = $_.capabilities.limits.max_context_window_tokens
-            maxPrompt = $_.capabilities.limits.max_prompt_tokens
-            maxOut  = $_.capabilities.limits.max_output_tokens
+            id      = $_.slug
+            owner   = $meta.owned_by
+            efforts = if ($meta) { $meta.capabilities.supports.reasoning_effort } else { @($_.supported_reasoning_levels | ForEach-Object { $_.effort }) }
+            ctx     = if ($meta.capabilities.limits.max_context_window_tokens) { $meta.capabilities.limits.max_context_window_tokens } else { $_.context_window }
+            maxPrompt = $meta.capabilities.limits.max_prompt_tokens
+            maxOut  = $meta.capabilities.limits.max_output_tokens
+            catalogModel = $_
         }
     }
-    # Dedup by id explicitly. We can't use `Sort-Object id -Unique` here: with an
-    # array-valued property (efforts) it merges the property across duplicate
-    # rows. Also do NOT keep the first duplicate blindly: suffix stripping can
-    # collapse a standard SKU and a 1M SKU into the same clean id, and whichever
-    # one the proxy lists first would otherwise decide Codex's context window.
-    # Keep the row with the largest advertised context instead.
+    # Keep provider model identities exact, including context and effort suffixes.
     $bestById = @{}
     foreach ($e in $entries) {
         if (-not $bestById.ContainsKey($e.id)) {
@@ -608,10 +603,7 @@ function Invoke-ModelPicker {
 # startup overrides below, because Codex's session config path is the final
 # source for the full-context compaction scope.
 #
-# Source: `codex debug models` (codex's own ModelsResponse), NOT a hand-written
-# file or a download. codex emits every field correctly — including the
-# mandatory ~21KB base_instructions per model — and it tracks the installed
-# codex version automatically.
+# Source: the proxy's Codex ModelsResponse, including non-native protocol adapters.
 #
 # auto_compact_token_limit is patched too so both Codex's model metadata and
 # session config paths agree on the same trigger.
@@ -651,54 +643,22 @@ function Set-CodexCatalogModelLimits($model, $metadata) {
         -Value $budget.autoCompactLimit -Force
 }
 
-function Get-CodexCatalogTemplate($catalogModels, $modelId) {
-    if ($modelId -notmatch '^gpt-\d+(?:\.\d+)?(?:-|$)') { return $null }
-
-    $versionStem = if ($modelId -match '^(gpt-\d+(?:\.\d+)?)') { $matches[1] } else { return $null }
-    $wantMini = $modelId -match '-mini(?:-|$)'
-    $sameVersion = $catalogModels | Where-Object {
-        ($_.slug -eq $versionStem -or $_.slug.StartsWith($versionStem + '-')) -and
-        ([bool]($_.slug -match '-mini(?:-|$)')) -eq $wantMini
-    } | Select-Object -First 1
-    if ($sameVersion) { return $sameVersion }
-
-    return $catalogModels | Where-Object {
-        $_.slug -match '^gpt-\d+(?:\.\d+)?(?:-|$)' -and
-        ([bool]($_.slug -match '-mini(?:-|$)')) -eq $wantMini
-    } | Select-Object -First 1
-}
-
-function Get-CodexCatalogDisplayName($modelId) {
-    return (($modelId -split '-') | ForEach-Object {
-        if ($_ -eq 'gpt') { 'GPT' }
-        elseif ($_.Length -gt 0) { $_.Substring(0, 1).ToUpperInvariant() + $_.Substring(1) }
-    }) -join '-'
-}
-
 function Merge-CodexCatalogModels($catalogModels, $models) {
-    $merged = @($catalogModels)
-    foreach ($model in $merged) {
-        $hit = $models | Where-Object { $_.id -eq $model.slug } | Select-Object -First 1
-        if ($hit -and $hit.ctx) {
-            Set-CodexCatalogModelLimits $model $hit
+    $available = @{}
+    foreach ($meta in $models) { $available[[string]$meta.id] = $meta }
+    $merged = @()
+    foreach ($entry in $catalogModels) {
+        $meta = $available[[string]$entry.slug]
+        if (-not $meta) { continue }
+        $clone = ($entry | ConvertTo-Json -Depth 100 -Compress) | ConvertFrom-Json
+        if ($meta.ctx) { Set-CodexCatalogModelLimits $clone $meta }
+        if ($null -ne $meta.efforts) {
+            $levels = @($meta.efforts | ForEach-Object { [pscustomobject]@{effort=$_;description="$_ reasoning effort"} })
+            $clone | Add-Member -MemberType NoteProperty -Name supported_reasoning_levels -Value $levels -Force
+            if ($meta.efforts -notcontains $clone.default_reasoning_level) {
+                $clone | Add-Member -MemberType NoteProperty -Name default_reasoning_level -Value (@($meta.efforts)[0]) -Force
+            }
         }
-    }
-
-    # GitHub can expose a new GPT SKU before the installed Codex version has
-    # that slug in its bundled catalog. A startup model_context_window override
-    # then appears to work only until compact/resume reloads model metadata and
-    # falls back to Codex's 272K default (258.4K effective). Clone a compatible
-    # bundled entry so the generated catalog covers that rollout gap. Using
-    # Codex's own entry keeps its schema and base instructions version-matched.
-    foreach ($hit in $models) {
-        if (-not $hit.ctx) { continue }
-        if ($merged | Where-Object { $_.slug -eq $hit.id } | Select-Object -First 1) { continue }
-        $template = Get-CodexCatalogTemplate $merged $hit.id
-        if (-not $template) { continue }
-        $clone = ($template | ConvertTo-Json -Depth 100 -Compress) | ConvertFrom-Json
-        $clone.slug = $hit.id
-        $clone.display_name = Get-CodexCatalogDisplayName $hit.id
-        Set-CodexCatalogModelLimits $clone $hit
         $merged += $clone
     }
     return $merged
@@ -706,56 +666,28 @@ function Merge-CodexCatalogModels($catalogModels, $models) {
 
 function Write-CodexCatalog($models) {
     $catalogPath = Join-Path $codexHome 'catalog.json'
+    $temporary = $null
     try {
-        # Generate the bundled model list from a THROWAWAY CODEX_HOME that has no
-        # model_catalog_json. codex 0.142+ loads model_catalog_json even for
-        # `debug models`, so running it against our real $codexHome makes codex
-        # merge the existing catalog's base_instructions back into its output;
-        # cxp then writes that back and EACH run doubles base_instructions
-        # (21KB -> ~21MB after ~10 runs -> a 1.5GB catalog that OOMs codex on
-        # load: "Error loading configuration: out of memory"). A clean temp home
-        # breaks the feedback loop -- codex always reports its pristine bundled
-        # models, never our patched catalog.
-        $tmpHome = Join-Path ([System.IO.Path]::GetTempPath()) ('cxp-cat-' + [Guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Force -Path $tmpHome | Out-Null
-        $minimalCfg = @"
-model_provider = "gc2cc"
-model = "gpt-5.5"
-[model_providers.gc2cc]
-name = "OpenAI"
-base_url = "$base/v1"
-wire_api = "responses"
-env_key = "OPENAI_API_KEY"
-requires_openai_auth = false
-"@
-        [System.IO.File]::WriteAllText((Join-Path $tmpHome 'config.toml'), $minimalCfg, (New-Object System.Text.UTF8Encoding $false))
-        $savedHome = $env:CODEX_HOME
-        $env:CODEX_HOME = $tmpHome
-        try {
-            $raw = & codex debug models 2>$null | Out-String
-        } finally {
-            $env:CODEX_HOME = $savedHome
-            Remove-Item -Recurse -Force $tmpHome -ErrorAction SilentlyContinue
-        }
-        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
-        # Sanity cap: a healthy `codex debug models` is ~200KB. If it is wildly
-        # larger, the feedback loop somehow re-armed -- refuse to write rather
-        # than persist a multi-MB catalog that bricks codex.
-        if ($raw.Length -gt 5MB) {
-            Write-Warning "[cxp] codex debug models returned $([int]($raw.Length/1MB))MB (expected ~0.2MB); skipping catalog to avoid OOM loop."
-            return $null
-        }
-        $cat = $raw | ConvertFrom-Json
-        if (-not $cat.models) { return $null }
-        $cat.models = @(Merge-CodexCatalogModels $cat.models $models)
-        # -Depth 100: ModelInfo is deeply nested; the default depth (2) would
-        # stringify nested arrays/objects and corrupt the file. Write UTF-8
-        # without BOM so serde_json doesn't choke on a leading byte-order mark.
+        # The proxy already supplies versioned native schemas and protocol adapters.
+        # Do not replace these with GPT templates or the CLI's bundled inventory.
+        $cat = [pscustomobject]@{ models = @(Merge-CodexCatalogModels @($models | ForEach-Object { $_.catalogModel }) $models) }
+        if (-not $cat.models.Count) { throw '[cxp] No compatible model metadata was returned.' }
         $json = $cat | ConvertTo-Json -Depth 100 -Compress
-        [System.IO.File]::WriteAllText($catalogPath, $json, (New-Object System.Text.UTF8Encoding $false))
+        if ($json.Length -gt 5MB) { throw '[cxp] Generated model catalog exceeds 5MB.' }
+        $temporary = Join-Path $codexHome ('catalog.' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        [IO.File]::WriteAllText($temporary, $json, (New-Object Text.UTF8Encoding $false))
+        if (Test-Path -LiteralPath $catalogPath) {
+            [IO.File]::Replace($temporary, $catalogPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary, $catalogPath)
+        }
         return $catalogPath
     } catch {
-        return $null
+        Write-Warning "[cxp] Model catalog refresh failed; retaining the previous catalog: $_"
+        if (Test-Path -LiteralPath $catalogPath) { return $catalogPath }
+        throw
+    } finally {
+        if ($temporary -and (Test-Path -LiteralPath $temporary)) { Remove-Item -LiteralPath $temporary -Force }
     }
 }
 
