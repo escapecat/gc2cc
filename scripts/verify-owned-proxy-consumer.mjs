@@ -69,7 +69,7 @@ export function verifyGlobalConsumer(archive, version, digest) {
     const prefix = join(temporary, 'global');
     execFileSync(process.execPath, [npm, 'install', '--global', '--prefix', prefix,
       '--cache', join(temporary, 'empty-cache'), '--offline', '--registry', 'http://127.0.0.1:9/',
-      '--ignore-scripts', '--no-audit', '--no-fund', '--update-notifier=false', resolve(archive)], {
+      '--ignore-scripts', '--engine-strict', '--no-audit', '--no-fund', '--update-notifier=false', resolve(archive)], {
       cwd: temporary, timeout: 600_000, windowsHide: true, stdio: 'pipe', maxBuffer: 8 * 1024 * 1024,
     });
     const root = join(prefix, 'node_modules', ...packageName.split('/'));

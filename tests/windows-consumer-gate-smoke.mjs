@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -47,6 +48,18 @@ try {
   const digest = createHash('sha256').update(readFileSync(archive)).digest('hex');
   verifyArchiveDigest(archive, digest);
   assert.throws(() => verifyArchiveDigest(archive, '0'.repeat(64)), /SHA-256 mismatch/);
+  if (process.platform === 'win32') {
+    write('package.json', { ...pkg, engines: { node: '>=999.0.0' } });
+    write('npm-shrinkwrap.json', lock);
+    const npm = join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+    const packed = JSON.parse(execFileSync(process.execPath, [npm, 'pack', '--ignore-scripts', '--json', '--offline',
+      '--update-notifier=false', '--cache', join(root, 'pack-cache')], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 30_000 }));
+    assert.throws(() => execFileSync(process.execPath, [npm, 'install', '--global', '--prefix', join(root, 'isolated-global'),
+      '--cache', join(root, 'empty-cache'), '--offline', '--registry', 'http://127.0.0.1:9/', '--ignore-scripts',
+      '--engine-strict', '--no-fund', '--no-audit', join(root, packed[0].filename)], {
+      cwd: root, encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 30_000,
+    }), (error) => String(error.stderr).includes('EBADENGINE'));
+  }
   console.log('Windows promotion verifier unit fixtures passed (not an actual release consumer gate)');
 } finally {
   assert.equal(dirname(root), resolve(tmpdir()), 'Unsafe fixture cleanup');

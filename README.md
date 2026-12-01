@@ -74,11 +74,25 @@ processes and rechecks after staging. Older Runners report pending without
 switching until upgraded.
 
 The proxy-only task stages a complete dependency prefix and SHA-256-pinned
-portable Node under `gc2cc\proxy-runtimes`; it does not change global Node,
+portable Node under `%ProgramFiles%\gc2cc-updater\proxy-runtimes`; it does not change global Node,
 Codex/Claude, wrappers, account credentials, or model configuration. Only after
-health succeeds does it publish `gc2cc\proxy-runtime.json` for managed accounts.
-An unsuccessful switch restores both previous service settings and runtime
-pointer, and retains the complete old prefix. Upstream startup can migrate the
+health and exact listener/process/parent identity checks succeed does it publish
+`%ProgramData%\gc2cc-updater\proxy-runtime.json` for managed accounts. Each attempt
+uses fresh protected staging and an empty offline npm cache; no user-staged Node
+or runtime is reused. The service controller is the protected, independently
+ZIP-hash-verified win64 NSSM, not the user-directory copy. Completion status carries
+minimal process attestation, never raw command lines or credentials.
+New service logs live in protected `service-logs` below the updater state root:
+SYSTEM/Administrators have full access and only the exact installing user has
+read access. Old SCM log paths are restored only for the accepted legacy rollback.
+Rollback journals containing original SCM arguments share the SYSTEM/Admin-only
+snapshot directory, not the user-readable status directory.
+An unsuccessful switch restores the previous proxy application, arguments,
+working directory, log paths and runtime pointer, and retains the complete old
+prefix. The service host remains the newly verified protected NSSM; the original
+host path is journaled for audit, not restored to a user-writable executable.
+Only the proxy config snapshot is promised byte-for-byte restoration, not every
+SCM field. Upstream startup can migrate the
 proxy's own `config.json`: after stopping the old service and before starting
 the new one, the updater saves its exact bytes (or original absence) under a
 SYSTEM/Administrators-only snapshot directory. A failed switch restores that
@@ -88,6 +102,15 @@ service home and refuses customized API-home overrides instead of guessing.
 It does not snapshot or roll back credentials or SQLite usage history. Bound status and rollback evidence
 live under `%ProgramData%\gc2cc-updater\`. This is content-pinned delivery, not a
 claim that GitHub has enabled server-side release immutability.
+
+This hardens controlled maintenance of existing installations, not the legacy
+full installer's initial service transaction. The first maintenance also migrates
+an equal-version legacy layout into the protected root. Its explicitly accepted
+first-migration rollback may restore the exact SCM-observed old application/config
+under the new trusted controller; that preserves the old installation's trust
+boundary, not improved provenance for its user-writable entry. Subsequent protected
+runtimes stay side by side for rollback. The full installer is not used for this
+four-machine rollout; redesigning its initial transaction is a separate review.
 
 Temporary download/npm-staging failures are retryable only before any service
 stop: attempts 1–4 retain the exact target identity and wait 15, 30, 60 and 120
