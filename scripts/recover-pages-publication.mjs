@@ -95,7 +95,6 @@ async function main() {
         return api(`repos/${repository}/pages/builds/latest`);
       },
     });
-    if (state === 'noop' && facts.intent?.state === 'open') api(`repos/${repository}/issues/${facts.intent.number}`, 'PATCH', { state: 'closed' });
     console.log(JSON.stringify({ state, target: facts.target }));
   } catch {
     // Error details from external tools may contain URLs or raw HTTP bodies.
