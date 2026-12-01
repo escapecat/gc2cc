@@ -25,6 +25,7 @@ jobs:
           ./tests/runtime-updater-smoke.ps1
           ./tests/proxy-updater-behavior.ps1
           ./tests/proxy-executable-security-smoke.ps1
+          ./tests/proxy-service-arguments-smoke.ps1
           ./tests/cxp-context-budget-smoke.ps1
           ./tests/cxp-model-catalog-smoke.ps1
       - name: Validate context budget on Windows PowerShell 5.1
@@ -34,3 +35,4 @@ jobs:
           ./tests/cxp-model-catalog-smoke.ps1
           ./tests/proxy-updater-behavior.ps1
           ./tests/proxy-executable-security-smoke.ps1
+          ./tests/proxy-service-arguments-smoke.ps1
