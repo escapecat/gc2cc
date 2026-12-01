@@ -74,7 +74,14 @@ portable Node under `gc2cc\proxy-runtimes`; it does not change global Node,
 Codex/Claude, wrappers, account credentials, or model configuration. Only after
 health succeeds does it publish `gc2cc\proxy-runtime.json` for managed accounts.
 An unsuccessful switch restores both previous service settings and runtime
-pointer, and retains the complete old prefix. Bound status and rollback evidence
+pointer, and retains the complete old prefix. Upstream startup can migrate the
+proxy's own `config.json`: after stopping the old service and before starting
+the new one, the updater saves its exact bytes (or original absence) under a
+SYSTEM/Administrators-only snapshot directory. A failed switch restores that
+config before restarting the old service; a successful switch keeps the new
+configuration. Automatic maintenance requires the verified default LocalSystem
+service home and refuses customized API-home overrides instead of guessing.
+It does not snapshot or roll back credentials or SQLite usage history. Bound status and rollback evidence
 live under `%ProgramData%\gc2cc-updater\`. This is content-pinned delivery, not a
 claim that GitHub has enabled server-side release immutability.
 

@@ -226,6 +226,99 @@ function Start-ProxyService {
     Start-Service -Name $Config.service_name
 }
 
+function Get-ProxyServiceEnvironment {
+    param([object] $Config)
+    $servicePath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($Config.service_name)"
+    $service = Get-ItemProperty -LiteralPath $servicePath
+    $parameters = Get-ItemProperty -LiteralPath (Join-Path $servicePath 'Parameters')
+    return @{ account = $service.ObjectName; environment = @($parameters.AppEnvironment); extra = @($parameters.AppEnvironmentExtra) }
+}
+
+function Assert-ProxyConfigPath {
+    param([object] $Config, [string] $Path)
+    $expected = [IO.Path]::GetFullPath((Join-Path $Config.user_home '.local\share\copilot-api\config.json'))
+    if ([IO.Path]::GetFullPath($Path) -ine $expected) { throw 'Proxy config path is not the verified default config file' }
+    $current = $expected
+    while ($current) {
+        if (Test-Path -LiteralPath $current) {
+            if ((Get-Item -Force -LiteralPath $current).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Proxy config path contains a reparse point' }
+        }
+        $parent = Split-Path -Parent $current
+        if (-not $parent -or $parent -eq $current) { break }
+        $current = $parent
+    }
+    return $expected
+}
+
+function Get-ProxyDefaultConfigPath {
+    param([object] $Config, [string] $Parameters)
+    if (-not $Config.user_home -or -not [IO.Path]::IsPathRooted($Config.user_home) -or $Parameters -match '(?i)--api-home') {
+        throw 'Proxy config home cannot be verified; refusing a custom or missing API home'
+    }
+    $service = Get-ProxyServiceEnvironment $Config
+    if ($service.account -notin @('LocalSystem', 'NT AUTHORITY\SYSTEM')) { throw 'Proxy service account is not the verified LocalSystem installation' }
+    $environment = @{}
+    foreach ($line in @($service.environment) + @($service.extra)) {
+        if (-not $line) { continue }
+        $index = $line.IndexOf('=')
+        if ($index -le 0) { throw 'Proxy service environment cannot be verified' }
+        $environment[$line.Substring(0, $index)] = $line.Substring($index + 1)
+    }
+    if ($environment.ContainsKey('COPILOT_API_HOME') -or
+        [Environment]::GetEnvironmentVariable('COPILOT_API_HOME', 'Machine') -or
+        [Environment]::GetEnvironmentVariable('COPILOT_API_HOME', 'Process') -or
+        $environment['USERPROFILE'] -ine $Config.user_home -or $environment['HOME'] -ine $Config.user_home) {
+        throw 'Proxy service API home is customized or differs from the verified installing user'
+    }
+    return Assert-ProxyConfigPath $Config (Join-Path $Config.user_home '.local\share\copilot-api\config.json')
+}
+
+function Set-ProxySnapshotDirectory {
+    param([string] $Path)
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+        $identity = New-Object Security.Principal.SecurityIdentifier($sid)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Save-ProxyConfigSnapshot {
+    param([object] $Config, [string] $Path, [string] $StateDirectory)
+    $verifiedPath = Assert-ProxyConfigPath $Config $Path
+    $directory = Join-Path $StateDirectory 'proxy-config-snapshots'
+    New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    if ((Get-Item -Force -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Proxy snapshot directory cannot be a reparse point' }
+    Set-ProxySnapshotDirectory $directory
+    $backup = Join-Path $directory ($([guid]::NewGuid().ToString('N')) + '.bin')
+    $exists = Test-Path -LiteralPath $verifiedPath
+    $digest = ''
+    if ($exists) {
+        $bytes = [IO.File]::ReadAllBytes($verifiedPath)
+        [IO.File]::WriteAllBytes($backup, $bytes)
+        $digest = (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash
+    }
+    return @{ path = $verifiedPath; backup = $backup; existed = $exists; sha256 = $digest }
+}
+
+function Restore-ProxyConfigSnapshot {
+    param([object] $Config, [object] $Snapshot)
+    $path = Assert-ProxyConfigPath $Config $Snapshot.path
+    if ($Snapshot.existed) {
+        if ((Get-FileHash -LiteralPath $Snapshot.backup -Algorithm SHA256).Hash -cne $Snapshot.sha256) { throw 'Proxy config snapshot integrity check failed; old service will not be restarted' }
+        $temporary = "$path.$([guid]::NewGuid().ToString('N')).restore"
+        try {
+            [IO.File]::WriteAllBytes($temporary, [IO.File]::ReadAllBytes($Snapshot.backup))
+            if (Test-Path -LiteralPath $path) { [IO.File]::Replace($temporary, $path, [NullString]::Value) }
+            else { [IO.File]::Move($temporary, $path) }
+        } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
+    } elseif (Test-Path -LiteralPath $path) {
+        if ((Get-Item -Force -LiteralPath $path).PSIsContainer) { throw 'Proxy config path is a directory; refusing removal' }
+        Remove-Item -LiteralPath $path -Force
+    }
+}
+
 function Invoke-ProxyUpdate {
     param([object] $Config, [object] $Manifest, [string] $StateDirectory, [switch] $DiscoverOnly, [int] $AttemptNumber = 1)
     Assert-ProxyManifest $Manifest
@@ -261,6 +354,7 @@ function Invoke-ProxyUpdate {
         Assert-ProxyIdle $Config
         $previousApplication = Get-ProxyServiceSetting $Config 'Application'
         $previousParameters = Get-ProxyServiceSetting $Config 'AppParameters'
+        $configPath = Get-ProxyDefaultConfigPath $Config $previousParameters
         $startIndex = $previousParameters.IndexOf(' start ', [StringComparison]::Ordinal)
         if ($startIndex -lt 0) { throw 'Existing proxy service start arguments are unrecognized' }
         $nextParameters = "`"$entry`"" + $previousParameters.Substring($startIndex)
@@ -270,8 +364,12 @@ function Invoke-ProxyUpdate {
         Write-ProxyJson (Join-Path $StateDirectory 'proxy-rollback.json') $previous
         & $writeStatus 'switching'
         $switchStarted = $true
+        $configSnapshot = $null
         try {
             Stop-ProxyService $Config
+            $configSnapshot = Save-ProxyConfigSnapshot $Config $configPath $StateDirectory
+            $previous.config_snapshot = $configSnapshot
+            Write-ProxyJson (Join-Path $StateDirectory 'proxy-rollback.json') $previous
             Set-ProxyServiceSetting $Config 'Application' $node
             Set-ProxyServiceSetting $Config 'AppParameters' $nextParameters
             Start-ProxyService $Config
@@ -283,6 +381,7 @@ function Invoke-ProxyUpdate {
             Stop-ProxyService $Config
             Set-ProxyServiceSetting $Config 'Application' $previousApplication
             Set-ProxyServiceSetting $Config 'AppParameters' $previousParameters
+            if ($configSnapshot) { Restore-ProxyConfigSnapshot $Config $configSnapshot }
             Start-ProxyService $Config
             Test-ProxyHealth $Config
             if ($previousPointer) { Write-ProxyJson $pointerPath $previousPointer }
