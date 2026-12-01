@@ -87,8 +87,12 @@ SYSTEM/Administrators have full access and only the exact installing user has
 read access. Old SCM log paths are restored only for the accepted legacy rollback.
 Rollback journals containing original SCM arguments share the SYSTEM/Admin-only
 snapshot directory, not the user-readable status directory.
-An unsuccessful switch restores both previous service settings and runtime
-pointer, and retains the complete old prefix. Upstream startup can migrate the
+An unsuccessful switch restores the previous proxy application, arguments,
+working directory, log paths and runtime pointer, and retains the complete old
+prefix. The service host remains the newly verified protected NSSM; the original
+host path is journaled for audit, not restored to a user-writable executable.
+Only the proxy config snapshot is promised byte-for-byte restoration, not every
+SCM field. Upstream startup can migrate the
 proxy's own `config.json`: after stopping the old service and before starting
 the new one, the updater saves its exact bytes (or original absence) under a
 SYSTEM/Administrators-only snapshot directory. A failed switch restores that

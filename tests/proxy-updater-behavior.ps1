@@ -198,6 +198,8 @@ try {
     try { Invoke-ProxyUpdate $config $manifest $testRoot; throw 'accepted bad candidate' } catch { if ($_ -notmatch 'rolled back') { throw } }
     Assert-Equal ((Get-Content -Raw -LiteralPath $pointerPath | ConvertFrom-Json).version) $oldPointer.version 'rollback retained previous pointer'
     if (-not ($script:events -contains 'Application=C:\original\node.exe') -or -not ($script:events -contains 'AppParameters=C:\original\main.js start --port 4141 --host 127.0.0.1')) { throw 'rollback did not restore both service settings' }
+    Assert-Equal @($script:events | Where-Object { $_ -eq 'protected-service-image' }).Count 2 'rollback keeps the trusted service host instead of restoring the legacy NSSM path'
+    Assert-Equal ((Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-config-snapshots\proxy-rollback.json') | ConvertFrom-Json).original_image_path) 'legacy-nssm.exe' 'legacy host path is audit evidence only'
     Assert-Equal ((Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-update-status.json') | ConvertFrom-Json).state) 'failed' 'rollback remains an explicit failure'
     Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($proxyConfigPath))) ([Convert]::ToBase64String($originalConfigBytes)) 'failed switch restores config BOM and line endings'
     $snapshot = (Get-Content -Raw -LiteralPath (Join-Path $testRoot 'proxy-config-snapshots\proxy-rollback.json') | ConvertFrom-Json).config_snapshot
