@@ -50,10 +50,46 @@ rewritten. A current turn that itself exceeds the limit fails clearly rather
 than silently dropping fresh evidence. This also lets a text-only follow-up
 recover an older image-heavy session. Other provider routes are unchanged.
 
-Updates remain pinned to owned builds. The monthly proxy-update PR checks our
-GitHub release assets and digest, never switches back to an upstream npm package.
-Run runtime upgrades only after active work has finished; Mori's existing device
-upgrade flow closes its runtime lanes and uses the fixed privileged updater.
+Updates remain pinned to owned builds, not the upstream npm namespace. A daily
+upstream sync validates and merges a stable release into the owned fork, retaining
+the historical-image budget. Its release workflow publishes a versioned package
+and SHA-256 without replacing existing assets. The daily gc2cc workflow verifies
+that release's successful validation, updates both installer and
+`proxy-release.json`, runs the full offline suite, and automatically merges only
+while the tested base is unchanged. Bot merges explicitly request CI and Pages
+publication, since `GITHUB_TOKEN` writes do not trigger another workflow or Pages
+build automatically. Merge conflicts or validation failures stop delivery.
+
+Machines check the published manifest every 15 minutes with a machine-specific
+offset. Discovery only writes an administrator-protected pending identity; it
+never restarts the proxy. Mori Runner 1.1.180 or later drains idle runtime lanes
+behind its durable dispatch fence and starts the fixed `\gc2cc\upgrade-proxy`
+task. Busy work defers maintenance; a running app-server alone is not evidence
+that a turn is active. The task itself refuses open native/managed-account
+processes and rechecks after staging. Older Runners report pending without
+switching until upgraded.
+
+The proxy-only task stages a complete dependency prefix and SHA-256-pinned
+portable Node under `gc2cc\proxy-runtimes`; it does not change global Node,
+Codex/Claude, wrappers, account credentials, or model configuration. Only after
+health succeeds does it publish `gc2cc\proxy-runtime.json` for managed accounts.
+An unsuccessful switch restores both previous service settings and runtime
+pointer, and retains the complete old prefix. Bound status and rollback evidence
+live under `%ProgramData%\gc2cc-updater\`. This is content-pinned delivery, not a
+claim that GitHub has enabled server-side release immutability.
+
+Temporary download/npm-staging failures are retryable only before any service
+stop: attempts 1–4 retain the exact target identity and wait 15, 30, 60 and 120
+minutes. A fifth failed attempt is terminal. Discovery cannot reset that count,
+and neither a not-yet-due retry nor an uncertain/failed switch is replayed.
+Mori restores normal lanes while waiting. Busy-process deferral does not consume
+this transient-failure budget. Digest, origin and compatibility failures remain
+terminal rather than being hidden in a retry loop.
+
+Existing installations can install just the fixed updater tasks with an elevated
+`install-proxy-updater.ps1`; that bootstrap does not run the full installer or
+replace a live proxy. The original explicit `upgrade-runtime` task remains
+available for separately authorized full runtime maintenance.
 
 `install.ps1` is idempotent and tolerates every prior gc2cc layout we've ever shipped:
 

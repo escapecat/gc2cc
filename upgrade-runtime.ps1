@@ -2,11 +2,17 @@
 [CmdletBinding()]
 param(
     [string] $ConfigPath = (Join-Path $env:ProgramData 'gc2cc-updater\config.json'),
-    [switch] $ProxyOnly
+    [switch] $ProxyOnly,
+    [switch] $CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+if ($ProxyOnly) {
+    & (Join-Path $PSScriptRoot 'update-proxy.ps1') -ConfigPath $ConfigPath -CheckOnly:$CheckOnly
+    exit $LASTEXITCODE
+}
 
 function Write-UpgradeStatus {
     param([string] $State, [string] $Message = '')
@@ -42,24 +48,6 @@ try {
         -UseBasicParsing
 
     $packagePath = Join-Path $config.install_dir 'npm\global\node_modules\@jeffreycao\copilot-api\package.json'
-    $installedVersion = if (Test-Path -LiteralPath $packagePath) {
-        try { (Get-Content -LiteralPath $packagePath -Raw | ConvertFrom-Json).version } catch { '' }
-    } else { '' }
-
-    if ($ProxyOnly) {
-        $installerText = Get-Content -LiteralPath $installer -Raw -Encoding UTF8
-        $pinnedMatch = [regex]::Match($installerText, 'gc2cc-v(?<version>\d+\.\d+\.\d+-gc2cc\.\d+)')
-        if (-not $pinnedMatch.Success) {
-            throw 'Downloaded installer does not declare a pinned owned proxy version'
-        }
-        $targetVersion = $pinnedMatch.Groups['version'].Value
-        $svc = Get-Service -Name ([string]$config.service_name) -ErrorAction SilentlyContinue
-        if ($installedVersion -eq $targetVersion -and $svc -and $svc.Status -eq 'Running') {
-            Write-UpgradeStatus 'up_to_date' "copilot-api $installedVersion"
-            exit 0
-        }
-    }
-
     $active = @(Get-CimInstance Win32_Process | Where-Object {
         $_.Name -in @('codex.exe', 'claude.exe')
     })
@@ -80,11 +68,7 @@ try {
         '-NonInteractive',
         '-Elevated'
     )
-    if ($ProxyOnly) {
-        $installArgs += @('-InstallClis', 'none', '-SkipAuth', '-SkipPath')
-    } else {
-        $installArgs += @('-InstallClis', ([string]$config.install_clis))
-    }
+    $installArgs += @('-InstallClis', ([string]$config.install_clis))
     & powershell.exe @installArgs
     if ($LASTEXITCODE -ne 0) { throw "gc2cc installer exited with $LASTEXITCODE" }
     $version = if (Test-Path -LiteralPath $packagePath) {

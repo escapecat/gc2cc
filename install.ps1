@@ -745,31 +745,15 @@ Register-ScheduledTask `
     -Force | Out-Null
 Ok "Privileged runtime updater registered: $updaterTaskPath$updaterTaskName"
 
-$autoUpdateTaskName = 'auto-update-proxy'
-$autoUpdateAction = New-ScheduledTaskAction `
-    -Execute 'powershell.exe' `
-    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$updaterScript`" -ProxyOnly"
-$autoUpdateTrigger = New-ScheduledTaskTrigger -Daily -At '04:15'
-$autoUpdatePrincipal = New-ScheduledTaskPrincipal `
-    -UserId 'NT AUTHORITY\SYSTEM' `
-    -LogonType ServiceAccount `
-    -RunLevel Highest
-$autoUpdateSettings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 1) `
-    -MultipleInstances IgnoreNew `
-    -StartWhenAvailable
-Register-ScheduledTask `
-    -TaskName $autoUpdateTaskName `
-    -TaskPath $updaterTaskPath `
-    -Action $autoUpdateAction `
-    -Trigger $autoUpdateTrigger `
-    -Principal $autoUpdatePrincipal `
-    -Settings $autoUpdateSettings `
-    -Description 'Daily idle-safe proxy auto-update for gc2cc copilot-api (SHA-256 verified, rollback on failure).' `
-    -Force | Out-Null
-Ok "Daily proxy auto-updater registered: $updaterTaskPath$autoUpdateTaskName"
+$proxyUpdaterSource = Join-Path $updaterRoot 'bootstrap-source'
+New-Item -ItemType Directory -Force -Path $proxyUpdaterSource | Out-Null
+foreach ($name in @('upgrade-runtime.ps1', 'update-proxy.ps1', 'install-proxy-updater.ps1')) {
+    $local = if ($PSScriptRoot) { Join-Path $PSScriptRoot $name } else { '' }
+    $destination = Join-Path $proxyUpdaterSource $name
+    if ($local -and (Test-Path -LiteralPath $local)) { Copy-Item -LiteralPath $local -Destination $destination -Force }
+    else { Invoke-WebRequest -Uri "$PagesBaseUrl/$name" -OutFile $destination -UseBasicParsing }
+}
+& (Join-Path $proxyUpdaterSource 'install-proxy-updater.ps1') -ConfigPath $updaterConfig -SourceDirectory $proxyUpdaterSource
 
 # ---------- 8. Claude Code CLI ----------
 # We're elevated here, so plain `npm install -g` would land in the admin
