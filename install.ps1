@@ -28,7 +28,7 @@ param(
     [string] $InstallDir   = (Join-Path $env:LOCALAPPDATA 'gc2cc'),
     [string] $NpmPackage   = 'https://github.com/escapecat/copilot-api/releases/download/gc2cc-v2.10.1-gc2cc.7/jeffreycao-copilot-api-2.10.1-gc2cc.7.tgz',
     [string] $ProxyPackageSha256 = '589c3db801b59b9eece306e4d5d25ed034803c2c8aa416bcb2c908f07cbc364d',
-    [string] $CodexPackage = '@openai/codex@0.149.1',
+    [string] $CodexPackage = '@openai/codex@0.172.0',
     [string] $NpmRegistry  = '',
     [string] $PagesBaseUrl = 'https://escapecat.github.io/gc2cc',
     # Primary: vendored zip on our own GitHub Release (byte-identical mirror
