@@ -22,8 +22,13 @@ $script:catalogEntries += @{slug='embed';visibility='list';supported_in_api=$tru
 $script:catalogEntries += @{slug='hidden';visibility='hide';supported_in_api=$true}
 $script:catalogEntries += @{slug='unsupported';visibility='list';supported_in_api=$false}
 $script:failCatalog = $false
+$script:lastCatalogUri = $null
+$script:lastCatalogHeaders = $null
 function Invoke-WebRequest {
-    if ($args -contains '-Headers') {
+    param($Uri, $Headers, $TimeoutSec, [switch]$UseBasicParsing)
+    if ($Headers) {
+        $script:lastCatalogUri = $Uri
+        $script:lastCatalogHeaders = $Headers
         if ($script:failCatalog) { throw 'Synthetic proxy outage' }
         return @{Content=(@{models=$script:catalogEntries} | ConvertTo-Json -Depth 20)}
     }
@@ -62,6 +67,37 @@ try {
     $rejected = $false
     try { Get-AvailableModels | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw 'Failed discovery must not masquerade as an empty successful list.' }
+
+    # Verify client version discovery avoids 1 MiB legacy catalog truncation without invoking codex.
+    $script:failCatalog = $false
+    $savedAppData = $env:APPDATA
+    $fakeRoot = Join-Path $testRoot 'gc2cc-install'
+    $codexHome = Join-Path $fakeRoot 'codex-home'
+    $fakePkgDir = Join-Path $fakeRoot 'codex-versions\0.171.0\node_modules\@openai\codex'
+    New-Item -ItemType Directory -Path $codexHome, $fakePkgDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakePkgDir 'package.json'), '{"name":"@openai/codex","version":"0.171.0"}')
+    try {
+        $env:APPDATA = Join-Path $testRoot 'empty-appdata'
+        function Get-Command { return $null }
+        Get-ProxyCodexCatalog | Out-Null
+        if ($script:lastCatalogUri -ne "$base/v1/models?client_version=0.171.0") {
+            throw "Expected client_version query parameter, got: $($script:lastCatalogUri)"
+        }
+        if ($script:lastCatalogHeaders['User-Agent'] -ne 'codex_cli_rs/0.171.0 (gc2cc)') {
+            throw "Expected semver User-Agent header, got: $($script:lastCatalogHeaders['User-Agent'])"
+        }
+        Remove-Item -LiteralPath (Join-Path $fakeRoot 'codex-versions') -Recurse -Force
+        Get-ProxyCodexCatalog | Out-Null
+        if ($script:lastCatalogUri -ne "$base/v1/models") {
+            throw "Expected fallback catalog URI without version, got: $($script:lastCatalogUri)"
+        }
+        if ($script:lastCatalogHeaders['User-Agent'] -ne 'codex_cli_rs/gc2cc') {
+            throw "Expected fallback User-Agent header, got: $($script:lastCatalogHeaders['User-Agent'])"
+        }
+    } finally {
+        $env:APPDATA = $savedAppData
+        Remove-Item Function:Get-Command -ErrorAction SilentlyContinue
+    }
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)
     $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\','/')
