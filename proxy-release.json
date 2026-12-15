@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "version": "2.10.1-gc2cc.7",
-  "package_url": "https://github.com/escapecat/copilot-api/releases/download/gc2cc-v2.10.1-gc2cc.7/jeffreycao-copilot-api-2.10.1-gc2cc.7.tgz",
-  "sha256": "589c3db801b59b9eece306e4d5d25ed034803c2c8aa416bcb2c908f07cbc364d",
+  "version": "2.10.24-gc2cc.1",
+  "package_url": "https://github.com/escapecat/copilot-api/releases/download/gc2cc-v2.10.24-gc2cc.1/jeffreycao-copilot-api-2.10.24-gc2cc.1.tgz",
+  "sha256": "ca84a6716efb26cd04059022b77d7fddb2bf88dbea4b3e6acaf4f10596a81060",
   "node_version": "22.23.4",
   "node_url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-win-x64.zip",
   "node_sha256": "cbc74b5e0982c9dbb41525fd8fb5dcd32fbee237863f7829072f4639a1ce5f20"
