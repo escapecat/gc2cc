@@ -229,8 +229,54 @@ function Get-ModelRank($id) {
 }
 
 # The proxy owns native and translated Responses compatibility, not vendor names.
+function Get-CodexClientVersion {
+    $candidates = @()
+    $cmd = Get-Command codex -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) {
+        $srcDir = Split-Path -Parent $cmd.Source
+        $candidates += (Join-Path $srcDir 'node_modules\@openai\codex\package.json')
+        if ($cmd.Source -match '\.(ps1|cmd|bat)$' -and (Test-Path -LiteralPath $cmd.Source)) {
+            try {
+                $shim = Get-Content -LiteralPath $cmd.Source -Raw -ErrorAction Stop
+                $m = [regex]::Match($shim, '([A-Za-z]:[^"''\r\n]*node_modules[\\/]@openai[\\/]codex)[\\/]')
+                if ($m.Success) {
+                    $candidates = @((Join-Path $m.Groups[1].Value 'package.json')) + $candidates
+                }
+            } catch {}
+        }
+    }
+    if ($env:APPDATA) {
+        $candidates += (Join-Path $env:APPDATA 'npm\node_modules\@openai\codex\package.json')
+    }
+    $gc2ccRoot = if ($codexHome) { Split-Path -Parent $codexHome } else { $null }
+    if ($gc2ccRoot) {
+        $versionsDir = Join-Path $gc2ccRoot 'codex-versions'
+        if (Test-Path -LiteralPath $versionsDir) {
+            $versionDirs = Get-ChildItem -LiteralPath $versionsDir -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+                Sort-Object { [version]$_.Name } -Descending
+            foreach ($dir in $versionDirs) {
+                $candidates += (Join-Path $dir.FullName 'node_modules\@openai\codex\package.json')
+            }
+        }
+    }
+    foreach ($pkgPath in $candidates) {
+        if (-not $pkgPath -or -not (Test-Path -LiteralPath $pkgPath)) { continue }
+        try {
+            $ver = [string]((Get-Content -LiteralPath $pkgPath -Raw -ErrorAction Stop | ConvertFrom-Json).version)
+            if ($ver -match '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+                return $ver
+            }
+        } catch {}
+    }
+    return $null
+}
+
 function Get-ProxyCodexCatalog {
-    $raw = (Invoke-WebRequest "$base/v1/models" -Headers @{'User-Agent'='codex_cli_rs/gc2cc'} -TimeoutSec 10 -UseBasicParsing -ErrorAction Stop).Content
+    $clientVersion = Get-CodexClientVersion
+    $catalogUrl = if ($clientVersion) { "$base/v1/models?client_version=$clientVersion" } else { "$base/v1/models" }
+    $userAgent = if ($clientVersion) { "codex_cli_rs/$clientVersion (gc2cc)" } else { 'codex_cli_rs/gc2cc' }
+    $raw = (Invoke-WebRequest $catalogUrl -Headers @{'User-Agent'=$userAgent} -TimeoutSec 10 -UseBasicParsing -ErrorAction Stop).Content
     if ($raw.Length -gt 5MB) { throw '[cxp] Proxy model catalog exceeds 5MB.' }
     $catalog = $raw | ConvertFrom-Json
     if (-not $catalog.models) { throw '[cxp] Proxy did not provide a Codex-compatible model catalog.' }
